@@ -129,6 +129,41 @@ class TestMidRunRefusal(_RunCase):
         self.assertEqual(self.translated, [])     # no job started after it
 
 
+class TestMidRunLeaseRefusal(_RunCase):
+    """A 507 gpu_leased refusal DURING the run (the rig hands out the card to
+    somebody else between two pages) must be a BACK-OFF, not a failure: the
+    page is deferred, no new job starts, and the run exits 6.
+
+    Exit 1 would make the nightly wrapper write "run: FAILED" -- a string the
+    cron artifact check FORBIDS -- and would lose the day's section. Exit 6 is
+    the "leased, stand down and retry" code the nightly is built around.
+
+    The 507 -> RigLeased conversion itself is covered by the contract test
+    (test_gpu_leased_in_chat_hands_the_lease_to_the_caller); this covers the
+    RUN's handling of that refusal."""
+
+    def test_a_507_gpu_leased_mid_run_exits_6_and_defers_the_page(self):
+        def refusing_translate(site_, rig_, text, lang, log=None, **kw):
+            raise tf.RigLeased("HTTP 507 [gpu_leased]: busy",
+                               {"holder": "crucibleforge-judge",
+                                "kind": "benchmark"}, 30)
+
+        args = argparse.Namespace(site="t", langs=None, files=None, force=False,
+                                  limit=None, dry_run=False, no_warmup=True,
+                                  workers=1)
+        ScriptedRig.script = [None]          # the lease LIST is readable and empty
+        err = io.StringIO()
+        with mock.patch.object(tf, "Rig", ScriptedRig), \
+                mock.patch.object(tf, "translate_with_recovery", refusing_translate):
+            with contextlib.ExitStack() as st:
+                st.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                st.enter_context(contextlib.redirect_stderr(err))
+                rc = tf.cmd_run(args, {"t": self.site()})
+        self.assertEqual(rc, 6)
+        self.assertIn("rig leased by 'crucibleforge-judge'", err.getvalue())
+        self.assertEqual(self.translated, [])      # no page was translated
+
+
 class TestNoWarmupStillChecksTheLease(_RunCase):
     def test_benchmark_lease_stops_before_the_first_job(self):
         ScriptedRig.script = [{"holder": "crucibleforge", "kind": "benchmark"}]

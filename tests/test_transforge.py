@@ -819,6 +819,109 @@ class TestStructureDeltas(unittest.TestCase):
         self.assertTrue(any(p.startswith("inline code: 3 -> 2") for p in problems), problems)
 
 
+class TestInlinePlaceholderShape(unittest.TestCase):
+    """2026-11-06: the nightly failed three pages on "inline code 1 -> 0".
+
+    The inline placeholder body is now INDEX-PREFIXED ("i0:model").
+    Measured on the rig, on the chunk that actually failed, 5 samples each:
+    the bare body kept all 4 placeholders 0/5 (the model paraphrased the
+    sentence and dissolved the span), the prefixed body kept them 5/5. The
+    prefix makes the placeholder read as a machine token instead of a word
+    the translator folds into the prose."""
+
+    def test_inline_body_carries_the_index_prefix(self):
+        masked, spans = tf.mask_code_spans("<p>run <code>model</code> now</p>")
+        self.assertIn('<tfspan i="0">i0:model</tfspan>', masked)
+
+    def test_roundtrip_is_still_lossless(self):
+        masked, spans = tf.mask_code_spans(CHUNK_SRC)
+        self.assertEqual(tf.restore_code_spans(masked, spans), CHUNK_SRC)
+
+    def test_prefixed_body_is_discarded_on_restore(self):
+        """The body is the model's playground; the ORIGINAL span is what
+        lands in the page, so a rewritten body cannot change the code."""
+        spans = ["<code>model</code>"]
+        out = tf.restore_code_spans("<p><tfspan i=\"0\">i0:MODEL</tfspan></p>", spans)
+        self.assertEqual(out, "<p><code>model</code></p>")
+
+    def test_unclosed_prefixed_body_does_not_leak_the_prefix(self):
+        """An open tag carrying our own "iN:" body but no close tag must be
+        consumed whole -- otherwise "i0:" would leak into the page as
+        stray text beside the pasted-back span."""
+        spans = ["<code>model</code>"]
+        out = tf.restore_code_spans('<p><tfspan i="0">i0:model</p>', spans)
+        self.assertEqual(out, "<p><code>model</code></p>")
+        self.assertNotIn("i0:", out)
+
+    def test_placeholder_still_matches_no_structure_check(self):
+        masked, _ = tf.mask_code_spans(CHUNK_SRC)
+        for name, pat in tf.STRUCTURE_CHECKS:
+            self.assertEqual(
+                len(re.findall(pat, '<tfspan i="0">i0:model</tfspan>')), 0,
+                f"placeholder collides with the {name!r} pattern")
+
+
+class TestFrontmatterJsonRecovery(unittest.TestCase):
+    """2026-11-06: two pages hard-failed with "frontmatter JSON parse failed
+    after retry" -- the model emitted a truncated/unescaped JSON object and
+    the old retry asked the same generic question again, so it failed the
+    same way twice. The retry is now CORRECTIVE (the model's own broken
+    reply plus the parse error and the text around it), and a still-broken
+    reply falls back to field-by-field plain text, which cannot be
+    malformed JSON and holds every item count by construction."""
+
+    def _site(self, **kw):
+        return make_site(link_dirs=[], languages=["es"], lang_names={"es": "Spanish"},
+                         prompt_template="instruct",
+                         translate_fields=["title", "excerpt", "keywords"],
+                         list_fields=["keywords"], **kw)
+
+    def _fm(self):
+        # translate_frontmatter() takes the frontmatter BLOCK, not the
+        # whole document (split_frontmatter() strips the --- fences).
+        return ('title: "A page"\nexcerpt: "Some excerpt"\n'
+                'keywords:\n  - "one"\n  - "two"\n')
+
+    def test_corrective_retry_shows_the_error_and_the_window(self):
+        site = self._site()
+        broken = '{"title": "A page", "excerpt": "Some excer'
+        rig = FakeRig([(broken, "stop"),
+                       ('{"title": "T", "excerpt": "E", "keywords": ["k1", "k2"]}', "stop")])
+        tr = tf.Translator(site, rig=rig)
+        out = tr.translate_frontmatter(self._fm(), "es")
+        self.assertIn("title: T", out)
+        self.assertIn("keywords:", out)
+        # the corrective message carries the parse error AND the text around
+        # it, and the model's own broken reply is quoted back to it
+        msgs = rig.calls[-1]["messages"]
+        self.assertIn("invalid", msgs[-1]["content"].lower())
+        self.assertIn("excer", msgs[-1]["content"])      # text around the error
+        self.assertIn("excer", msgs[-2]["content"])      # its own broken reply
+
+    def test_unrecoverable_json_falls_back_to_field_by_field(self):
+        site = self._site()
+        broken = '{"title": "A page", "excerpt": "Some excer'
+        rig = FakeRig([(broken, "stop"), (broken, "stop"),
+                       ("T", "stop"), ("E", "stop"), ("k1", "stop"), ("k2", "stop")])
+        tr = tf.Translator(site, rig=rig)
+        out = tr.translate_frontmatter(self._fm(), "es")
+        self.assertIn("title: T", out)
+        self.assertIn("excerpt: E", out)
+        # item count holds by construction
+        self.assertIn("k1", out)
+        self.assertIn("k2", out)
+        self.assertEqual(out.count("- k"), 2)
+
+    def test_fallback_does_not_ship_untranslated_content(self):
+        site = self._site()
+        broken = '{"title": "A page"'
+        rig = FakeRig([(broken, "stop"), (broken, "stop"),
+                       ("T", "stop"), ("E", "stop"), ("k1", "stop"), ("k2", "stop")])
+        tr = tf.Translator(site, rig=rig)
+        out = tr.translate_frontmatter(self._fm(), "es")
+        self.assertNotIn("Some excerpt", out)
+
+
 class TestTranslateChunkContract(unittest.TestCase):
     """The regression that broke the nightly translation job for es/zh: an inline
     <code> count drift is recoverable model noise, but had no retry — only
@@ -1857,6 +1960,56 @@ class TestExcludeTermsInPrompt(unittest.TestCase):
 
     def test_default_exclude_is_empty(self):
         self.assertEqual(tf.Translator(_bleed_site(), None).exclude_terms, ())
+
+
+class TestReportHeading(unittest.TestCase):
+    """The fleet artifact check (fleet.yaml, translate-web-changes) requires the
+    literal line "## Translation scan (transforge)" in the day's memory file.
+
+    The report step appends that section, so the heading is a CONTRACT between
+    this file and the cron-artifact check -- for weeks the nightly wrote
+    "### transforge nightly (...)" instead and the check read the section as
+    missing. The heading must therefore be EXACTLY "## Translation scan
+    (transforge)": the timestamp goes on its own sub-line, never welded onto
+    the heading line."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        orig = tf.STATE_DIR
+        tf.STATE_DIR = os.path.join(self.tmp.name, "state")
+        self.addCleanup(lambda: setattr(tf, "STATE_DIR", orig))
+        self.root = os.path.join(self.tmp.name, "site")
+        write(os.path.join(self.root, "content", "a.md"), "# A\n\nHello.\n")
+
+    def _site(self):
+        return make_site(name="t", root=self.root, content_dirs=["content"],
+                         languages=["es"], link_dirs=[], model="vendor/m")
+
+    def _report_text(self):
+        """Run cmd_report into a temp file and return what it wrote."""
+        out = os.path.join(self.tmp.name, "daily.md")
+        args = argparse.Namespace(append=out)
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = tf.cmd_report(args, {"t": self._site()})
+        self.assertEqual(rc, 0)
+        with open(out, encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_the_heading_is_exactly_the_line_the_checker_wants(self):
+        text = self._report_text()
+        self.assertIn("## Translation scan (transforge)\n", text)
+
+    def test_the_timestamp_is_on_its_own_line_not_the_heading(self):
+        # the appended block is preceded by a blank line; the heading is the
+        # first line of the SECTION, and the timestamp sits under it.
+        lines = [ln for ln in self._report_text().splitlines() if ln.strip()]
+        self.assertEqual(lines[0], "## Translation scan (transforge)")
+        self.assertTrue(lines[1].startswith("- timestamp: "), lines[1])
+
+    def test_the_report_counts_the_site(self):
+        text = self._report_text()
+        self.assertIn("- **t**: 1 pairs", text)
 
 
 class TestVersionFlag(unittest.TestCase):

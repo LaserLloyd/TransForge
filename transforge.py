@@ -980,6 +980,48 @@ class Translator:
             raise RuntimeError("empty frontmatter field translation")
         return out
 
+    def _fm_field_text(self, value, lang):
+        """One frontmatter field as plain text -- no JSON anywhere.
+
+        The hunyuan-mt path has always translated frontmatter this way; the
+        instruct template used a single JSON round-trip for the whole block.
+        A chat model that emits one unescaped quote inside a long translated
+        string then breaks json.loads() for EVERY field at once, so this is
+        the recovery path that cannot fail that way."""
+        s = self.site
+        if s.prompt_template == "hunyuan-mt":
+            return self._mt_text(value, lang)
+        prompt = self.text_prompt(lang, value) + "\n\n" + value
+        data = self.rig.chat([{"role": "user", "content": prompt}],
+                              s.max_tokens_fm, s.temperature)
+        choice = data["choices"][0]
+        out = choice["message"]["content"].strip()
+        if choice.get("finish_reason") == "length" or not out:
+            data = self.rig.chat([{"role": "user", "content": prompt}],
+                                  s.max_tokens_fm_retry, s.temperature)
+            out = data["choices"][0]["message"]["content"].strip()
+        if not out:
+            raise RuntimeError("empty frontmatter field translation")
+        return out
+
+    def _fm_fieldwise(self, orig, keys, lang):
+        """Frontmatter translated one field (one list item) at a time.
+
+        Item counts hold by construction, and no reply can be malformed."""
+        translated = {}
+        for k in keys:
+            v = orig[k]
+            if isinstance(v, str) and v.strip():
+                translated[k] = self._fm_field_text(v, lang)
+            elif isinstance(v, list):
+                translated[k] = [self._fm_field_text(x, lang)
+                                 if isinstance(x, str) and x.strip() else x
+                                 for x in v]
+        merged = dict(orig)
+        merged.update(translated)
+        return yaml.safe_dump(merged, allow_unicode=True, sort_keys=False,
+                              default_flow_style=False).strip()
+
     def translate_frontmatter(self, fm_text, lang):
         s = self.site
         orig = yaml.safe_load(fm_text)
@@ -990,21 +1032,7 @@ class Translator:
             return fm_text.strip()
         if s.prompt_template == "hunyuan-mt":
             # field-by-field plain text: item counts hold by construction
-            translated = {}
-            for k in keys:
-                v = orig[k]
-                if isinstance(v, str) and v.strip():
-                    translated[k] = self._mt_text(v, lang)
-                elif isinstance(v, list):
-                    translated[k] = [self._mt_text(x, lang)
-                                     if isinstance(x, str) and x.strip() else x
-                                     for x in v]
-                else:
-                    continue
-            merged = dict(orig)
-            merged.update(translated)
-            return yaml.safe_dump(merged, allow_unicode=True, sort_keys=False,
-                                  default_flow_style=False).strip()
+            return self._fm_fieldwise(orig, keys, lang)
         sys_prompt = self.fm_prompt(keys, lang, fm_text)
         messages = [{"role": "system", "content": sys_prompt},
                     {"role": "user", "content": fm_text}]
@@ -1023,21 +1051,36 @@ class Translator:
         raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw).strip()
         try:
             translated = json.loads(raw)
-        except json.JSONDecodeError:
+        except json.JSONDecodeError as e:
+            # CORRECTIVE retry: hand the model back its OWN broken reply AND
+            # the exact spot that failed to parse. The old retry only said
+            # "that was not valid JSON", which is the one thing a translation
+            # model cannot act on -- so the page died on the second identical
+            # failure (2026-11-06: the `ar` and `pt` siblings of two pages).
+            window = raw[max(0, e.pos - 200):e.pos + 200]
             data = self.rig.chat(
                 [{"role": "system", "content": sys_prompt},
                  {"role": "user", "content": fm_text},
                  {"role": "assistant", "content": raw or "(empty)"},
                  {"role": "user", "content":
-                  "That was not valid JSON. Respond with ONLY a valid JSON object "
-                  "containing exactly the requested keys."}],
+                  "That JSON was invalid: " + str(e) + ". The text around the "
+                  "error was:\n" + window + "\nReply with the WHOLE JSON "
+                  "object again, every value properly quoted and every inner "
+                  "double quote escaped with a backslash."}],
                 s.max_tokens_fm_retry, s.temperature)
             raw = re.sub(r"^```(?:json)?\s*|\s*```$", "",
                          data["choices"][0]["message"]["content"].strip()).strip()
             try:
                 translated = json.loads(raw)
-            except json.JSONDecodeError as e:
-                raise RuntimeError(f"frontmatter JSON parse failed after retry: {e}")
+            except json.JSONDecodeError as e2:
+                # The JSON envelope is an OPTIMISATION, not a contract: one
+                # unescaped quote inside a long translated string must not take
+                # the whole page down. Recover field by field -- the SAME
+                # mechanism the hunyuan-mt path uses for every page -- which
+                # cannot emit malformed JSON and still holds every item count.
+                print(f"WARN frontmatter JSON unusable ({e2}); recovering "
+                      f"field-by-field", file=sys.stderr)
+                return self._fm_fieldwise(orig, keys, lang)
         missing = [k for k in keys if k not in translated]
         if missing:
             raise RuntimeError(f"frontmatter JSON missing keys: {missing}")
@@ -1306,8 +1349,15 @@ CODE_SPAN_RE = re.compile(
 # <tfspan i="0">body</tfspan> would match only its opening tag and leave the
 # body and close tag stranded in the output.
 CODE_PLACEHOLDER_RE = re.compile(
-    r'<tfspan\s+i="(\d+)"\s*>.*?</tfspan>'
+    # Paired form first, and its body may hold anything EXCEPT another
+    # placeholder: a body that ran into the next <tfspan> would eat a
+    # whole span (and the count check would then blame the wrong thing).
+    r'<tfspan\s+i="(\d+)"\s*>((?:(?!<tfspan).)*?)</tfspan>'
     r'|<tfspan\s+i="(\d+)"\s*/>'
+    # An open tag carrying OUR OWN "iN:" body but no close tag: the body
+    # has to be consumed too, or the index prefix would leak into the page
+    # as stray text beside a pasted-back code span.
+    r'|<tfspan\s+i="(\d+)"\s*>i\d+:[^<]*'
     r'|<tfspan\s+i="(\d+)"\s*>', re.S)
 
 
@@ -1381,7 +1431,8 @@ def mask_code_spans(text):
 
     def _inline(m):
         spans.append(m.group(0))
-        return f'<tfspan i="{len(spans) - 1}">{m.group(1)}</tfspan>'
+        i = len(spans) - 1
+        return f'<tfspan i="{i}">i{i}:{m.group(1)}</tfspan>'
 
     return INLINE_CODE_RE.sub(_inline, BLOCK_CODE_RE.sub(_block, text)), spans
 
@@ -2197,7 +2248,8 @@ def cmd_models(args, sites):
 
 
 def cmd_report(args, sites):
-    lines = [f"## Translation scan (transforge) — {now_iso()}"]
+    lines = ["## Translation scan (transforge)",
+             f"- timestamp: {now_iso()}"]
     total_todo = 0
     for site in sites.values():
         manifest = Manifest(site.name)
