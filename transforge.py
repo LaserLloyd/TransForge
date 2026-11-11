@@ -1298,11 +1298,13 @@ class Translator:
         hands the caller the verification verdict instead of raising, so a
         recovery ladder can inspect WHY a page failed."""
         fm_text, body = split_frontmatter(source_text)
+        # Copy the source's link/image targets back BEFORE the /<lang>/ rewrite:
+        # the model can mangle a URL in a way no count can see.
+        body_out = restore_link_targets(body, self.translate_body(body, lang))
         if fm_text is None:
-            out = self.translate_body(source_text, lang)
+            out = body_out
         else:
             fm_out = self.translate_frontmatter(fm_text, lang)
-            body_out = self.translate_body(body, lang)
             out = "---\n" + fm_out + "\n---\n\n" + body_out + "\n"
         out = rewrite_internal_links(out, lang, self.site)
         return out, verify_structure(source_text, out, lang, self.site)
@@ -1467,6 +1469,59 @@ def restore_code_spans(text, spans):
     return CODE_PLACEHOLDER_RE.sub(_repl, text)
 
 
+# --------------------------------------------------------------------- links
+# A URL is not prose. The model is told never to touch one, but a COUNT cannot
+# tell `guide` from `guise`: on 2026-11-11 a sweep emitted
+# "deepseek-running-locally-a-4-step-guise-..." and "how-to-have-an-llM-..."
+# while every href count still matched, and three publish attempts died on the
+# resulting 404 (ALERT FINDINGS 4, 15, 22, 23). So targets are COPIED from the
+# source by position. Reordering two links would pair the wrong target, but a
+# reorder keeps the count and the model has no reason to reorder anchors; a
+# mangled target is the real, measured failure.
+ATTR_TARGET_RE = re.compile(r'\b(href|src)="([^"]*)"')
+
+
+def attr_targets(text):
+    """Every href/src VALUE in document order."""
+    return [m.group(2) for m in ATTR_TARGET_RE.finditer(text)]
+
+
+def restore_link_targets(src, out):
+    """Paste every href/src value from the source onto the output, in order.
+
+    A count mismatch returns the output untouched: that is the count gate's
+    case, and pairing the wrong target with the wrong attribute would hide it.
+    """
+    want = attr_targets(src)
+    if len(want) != len(attr_targets(out)):
+        return out
+    i = -1
+
+    def _repl(m):
+        nonlocal i
+        i += 1
+        return f'{m.group(1)}="{want[i]}"'
+
+    return ATTR_TARGET_RE.sub(_repl, out)
+
+
+def link_target_problems(src_body, out_body, lang, site):
+    """Source targets the output did not keep verbatim (a /<lang>/ prefix on an
+    internal link is the one sanctioned difference)."""
+    want, got = attr_targets(src_body), attr_targets(out_body)
+    if len(want) != len(got):
+        return []                    # the count check reports this case
+    dirs = link_dirs_pattern(site) if site.link_dirs else None
+    problems = []
+    for a, b in zip(want, got):
+        if a == b:
+            continue
+        if dirs and b == f"/{lang}{a}" and re.match(rf"^/(?:{dirs})/", a):
+            continue
+        problems.append(f"link target changed: {a} -> {b}")
+    return problems[:5]
+
+
 def _translation_exists(site, link_dir, slug, lang):
     slug = slug.split("#")[0]
     content_root = os.path.join(site.root, "content")
@@ -1612,6 +1667,7 @@ def verify_structure(src, out, lang, site):
     _, out_body = split_frontmatter(out)
     for name, a, b in structure_deltas(src_body, out_body):
         problems.append(f"{name}: {a} -> {b}")
+    problems += link_target_problems(src_body, out_body, lang, site)
     if site.link_dirs:
         dirs = link_dirs_pattern(site)
         bare_src = count(src, rf'href="/(?:{dirs})/')
