@@ -205,6 +205,31 @@ class TestVerifyStructure(unittest.TestCase):
         problems = tf.verify_structure(src, src, "ar", self.site)
         self.assertTrue(any("script characters" in p for p in problems), problems)
 
+    def test_lost_fenced_block_is_caught(self):
+        """2026-11-11: infoforge es was WRITTEN with an OK line while its EN
+        ```text block (the grounded system prompt) had become unfenced prose --
+        the verifier never counted fenced blocks. fence 14 -> 12 must be a
+        problem, at document level."""
+        src = ("<p>" + "word " * 80 + "</p>\n"
+               "```text\nYou are a grounded assistant.\n```\n")
+        out = "<p>" + "mot " * 80 + "</p>\n"
+        problems = tf.verify_structure(src, out, "fr", self.site)
+        self.assertTrue(
+            any(p.startswith("markdown fences: 2 -> 0") for p in problems),
+            problems)
+
+    def test_identical_fenced_blocks_pass(self):
+        src = "<p>" + "word " * 80 + "</p>\n```text\nx\n```\n"
+        out = "<p>" + "mot " * 80 + "</p>\n```text\ny\n```\n"
+        self.assertEqual(tf.verify_structure(src, out, "fr", self.site), [])
+
+    def test_fence_count_counts_delimiter_lines_only(self):
+        self.assertEqual(tf.md_fence_count("```text\nx\n```\n"), 2)
+        self.assertEqual(tf.md_fence_count("```text\nx\n"), 1,
+                         "an unclosed fence is still a fence")
+        self.assertEqual(tf.md_fence_count("a ```inline``` b"), 0,
+                         "triple backticks inside a line are not a fence")
+
 
 # ---------------------------------------------------- internal link rewrite
 class LinkFixture(unittest.TestCase):
@@ -2020,6 +2045,20 @@ class TestTranslateWithRecovery(unittest.TestCase):
         out, via, seen = _run_recovery(site, [(CLEAN, ["inline code: 3 -> 5"]), (CLEAN, [])])
         self.assertEqual(via, "fallback-model")
         self.assertEqual(seen[1]["model"], site.fallback_model)
+
+    def test_fence_mismatch_goes_to_fallback_model(self):
+        """A fence mismatch is a structure problem, so it rides the existing
+        fallback_model rung (one retry on the proven instruct path) rather than
+        burning same-model re-rolls on a deterministic failure."""
+        site = _bleed_site(fallback_model="unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q5_K_S",
+                           fallback_prompt_template="instruct")
+        out, via, seen = _run_recovery(
+            site, [(CLEAN, ["markdown fences: 14 -> 12"]), (CLEAN, [])])
+        self.assertEqual(out, CLEAN)
+        self.assertEqual(via, "fallback-model")
+        self.assertEqual(len(seen), 2, "no same-model retry loop on a fence delta")
+        self.assertEqual(seen[1]["model"], site.fallback_model)
+        self.assertEqual(seen[1]["prompt_template"], "instruct")
 
     def test_chunk_structure_error_without_fallback_raises_original(self):
         site = _bleed_site(fallback_model="")

@@ -1617,6 +1617,19 @@ MD_INLINE_CODE_RE = re.compile(r"(?<!`)`([^`\n]+)`(?!`)")
 MD_FENCE_RE = re.compile(r"(?ms)^```[^\n]*\n.*?(?:^```[ \t]*$|\Z)")
 MD_STRUCTURE_CHECK = ("markdown inline code", MD_INLINE_CODE_RE)
 
+# Fence DELIMITERS are structure too, and until 2026-11-11 nothing counted
+# them: infoforge es was written with an `OK` line while the EN ```text block
+# at source lines 183-193 had been dissolved into prose (fence 14 -> 12).
+# Counted on the whole body only -- never per chunk, for the same reason
+# MD_FENCE_RE exists: a block can straddle a chunk boundary, where a per-chunk
+# count would see two half-fences and burn rig time on a false retry.
+MD_FENCE_COUNT_RE = re.compile(r"(?m)^```[^`\n]*$")
+
+
+def md_fence_count(text):
+    """Number of fenced-block delimiter lines (open + close) in a body."""
+    return len(MD_FENCE_COUNT_RE.findall(text))
+
 
 def md_inline_spans(text):
     """The inner text of every Markdown inline code span, fences excluded."""
@@ -1667,6 +1680,11 @@ def verify_structure(src, out, lang, site):
     _, out_body = split_frontmatter(out)
     for name, a, b in structure_deltas(src_body, out_body):
         problems.append(f"{name}: {a} -> {b}")
+    # Fenced-block count, document level only (see MD_FENCE_COUNT_RE).
+    fences_src = md_fence_count(src_body)
+    fences_out = md_fence_count(out_body)
+    if fences_src != fences_out:
+        problems.append(f"markdown fences: {fences_src} -> {fences_out}")
     problems += link_target_problems(src_body, out_body, lang, site)
     if site.link_dirs:
         dirs = link_dirs_pattern(site)

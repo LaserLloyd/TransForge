@@ -3,6 +3,17 @@
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [SemVer](https://semver.org/) (pre-1.0: minor bumps may change behaviour).
 
+## Unreleased
+
+### Fixed
+- `verify_structure` now counts fenced Markdown block delimiters (bodies only,
+  document level — never per chunk, where a block can straddle a boundary).
+  A lost fenced block used to pass the gate: on 2026-11-11 the infoforge `es`
+  sibling was written with an `OK` line while its EN ```text block had become
+  unfenced prose (fence 14 -> 12). A fence mismatch is a structure problem, so
+  it takes the existing one-shot `fallback_model` rung rather than burning
+  same-model re-rolls on a deterministic failure.
+
 ## 0.3.1 — 2026-11-01
 
 ### Added
