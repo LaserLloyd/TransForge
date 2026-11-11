@@ -380,12 +380,17 @@ class TestClassify(unittest.TestCase):
         self.sib("<p>手で直した</p>\n")
         self.assertEqual(tf.classify(self.site, self.m, self.rel, "ja")[0], "EDITED")
 
-    def test_edited_wins_over_stale(self):
+    def test_edited_and_stale_is_reported_as_both(self):
+        """2026-11-11: this used to assert "EDITED". Returning the single
+        earlier state is exactly why `status` reported 0 stale (and the nightly
+        scan "all current") over 61 pairs that were hand-edited AND out of
+        date -- the STALE check below it was never reached."""
         self.sib("<p>訳</p>\n")
         self.record()
         self.sib("<p>手で直した</p>\n")
         write(os.path.join(self.root, self.rel), "<p>source v2</p>\n")
-        self.assertEqual(tf.classify(self.site, self.m, self.rel, "ja")[0], "EDITED")
+        self.assertEqual(tf.classify(self.site, self.m, self.rel, "ja")[0],
+                         "EDITED+STALE")
 
     def test_drift_on_cfg_hash_change(self):
         self.sib("<p>訳</p>\n")
@@ -975,13 +980,18 @@ class TestTranslateChunkContract(unittest.TestCase):
     def test_contract_covers_every_document_gate_marker(self):
         """translate_chunk and verify_structure must judge the same markers —
         an invariant the document is rejected for with no chunk retry is
-        exactly the defect this test exists to prevent."""
+        exactly the defect this test exists to prevent. Markdown inline code
+        (`like this`) is judged by both gates through md_code_deltas(); it is
+        listed here so a new HTML marker cannot be added without this
+        contract being read."""
         self.assertEqual(
-            [n for n, _ in tf.STRUCTURE_CHECKS],
+            [n for n, _ in tf.STRUCTURE_CHECKS] + [tf.MD_STRUCTURE_CHECK[0]],
             ["headings h2/h3", "svg open", "svg close",
              "code blocks open", "code blocks close", "inline code",
              "tables open", "tables close", "figures open", "figures close",
-             "images", "links", "src attrs", "svg path d=", "svg text elements"])
+             "images", "links", "src attrs", "svg path d=", "svg text elements",
+             "markdown inline code"])
+
 
 
 # ------------------------------------------------------- code-span masking
@@ -1020,6 +1030,113 @@ class TestMaskCodeSpans(unittest.TestCase):
         out = tf.restore_code_spans('<p><tfspan i="9"/></p>', spans)
         self.assertIn('<tfspan i="9"/>', out)
         self.assertEqual(tf.count(out, r"<code[\s>]"), 0)
+
+
+class TestMarkdownCodeSpanContract(unittest.TestCase):
+    """2026-11-11: the site's pages are Markdown. Their code is `backtick`
+    spans, not HTML <code> -- 54 of them on the page this was found on, against
+    4 HTML ones. Both the masker and STRUCTURE_CHECKS only knew HTML, so those
+    spans were handed to the model verbatim: it translated their contents
+    (`Win (Left)` -> `Win (Links)`) and sometimes dropped them entire, and
+    nothing noticed. That shipped as chatforge-local-npu-ai-assistant.{ar,de}.md
+    with 52/53 spans against the source's 54 and the F23 key combo mangled."""
+
+    SRC = ("Remap `Win (Left) + Shift (Left) + F23` to `Ctrl+Alt+C` in "
+           "`config.toml`.")
+
+    def test_markdown_spans_are_masked_and_restored_verbatim(self):
+        masked, spans = tf.mask_code_spans(self.SRC)
+        self.assertEqual(len(spans), 3)
+        self.assertNotIn("`", masked, "the model must never see a backtick")
+        self.assertEqual(tf.restore_code_spans(masked, spans), self.SRC)
+
+    def test_masked_body_stays_visible_so_the_placeholder_is_not_dissolved(self):
+        # same measured asymmetry as an inline <code>: an opaque token gets
+        # paraphrased away, a readable body survives.
+        masked, _ = tf.mask_code_spans(self.SRC)
+        self.assertIn("i0:Win (Left) + Shift (Left) + F23", masked)
+
+    def test_a_translated_masked_body_is_discarded_on_restore(self):
+        masked, spans = tf.mask_code_spans(self.SRC)
+        mangled = masked.replace("i0:Win (Left) + Shift (Left) + F23",
+                                 "i0:Win (Links) + Shift (Links) + F23")
+        self.assertEqual(tf.restore_code_spans(mangled, spans), self.SRC)
+
+    def test_fence_delimiters_are_not_inline_spans(self):
+        for text in ("```bash\n$ transforge status\n```\n", "```\ncode\n```\n"):
+            self.assertEqual(tf.mask_code_spans(text)[1], [], text)
+
+    def test_backticks_inside_an_html_code_element_are_one_span(self):
+        src = '<p>read <code>the `x` flag</code> then `y`</p>'
+        masked, spans = tf.mask_code_spans(src)
+        self.assertEqual(len(spans), 2, "no double-masking of one element")
+        self.assertEqual(tf.restore_code_spans(masked, spans), src)
+
+    def test_placeholder_collides_with_no_markdown_check(self):
+        self.assertEqual(tf.count('<tfspan i="0">i0:model</tfspan>',
+                                  tf.MD_STRUCTURE_CHECK[1]), 0)
+
+    def test_a_dropped_markdown_span_is_a_delta(self):
+        out = "Remap Win (Left) + Shift (Left) + F23 to Ctrl+Alt+C in config.toml."
+        self.assertIn(("markdown inline code", 3, 0),
+                      tf.structure_deltas(self.SRC, out))
+
+    def test_a_mangled_markdown_span_is_a_delta(self):
+        out = self.SRC.replace("Win (Left) + Shift (Left) + F23",
+                               "Win (Links) + Shift (Links) + F23")
+        names = [n for n, _, _ in tf.structure_deltas(self.SRC, out)]
+        self.assertIn("markdown inline code", names)
+
+    def test_an_added_markdown_span_is_not_a_loss(self):
+        """The corpus shows the model wrapping translated terms in backticks on
+        its own. Invented markup is a style difference; losing protected code
+        is the damage this contract is about."""
+        out = self.SRC + " Also `otra cosa`."
+        self.assertEqual(tf.structure_deltas(self.SRC, out), [])
+
+    def test_document_gate_rejects_a_lost_markdown_span(self):
+        site = make_site(link_dirs=[])
+        out = "Remap Win (Left) + Shift (Left) + F23 to Ctrl+Alt+C in config.toml."
+        problems = tf.verify_structure(self.SRC, out, "ja", site)
+        self.assertTrue(
+            any(p.startswith("markdown inline code") for p in problems), problems)
+
+    def test_document_gate_ignores_frontmatter_spans(self):
+        """The frontmatter is translated field-by-field through its own
+        pipeline and is never masked, so counting spans there would reject
+        pages for drift this fix does not address -- and hide the body
+        contract behind it."""
+        site = make_site(link_dirs=[])
+        src = '---\ntitle: "A `code` title"\n---\n\nBody `kept`.\n'
+        out = '---\ntitle: "Ein `Code` Titel"\n---\n\nBody `kept`.\n'
+        problems = tf.verify_structure(src, out, "ja", site)
+        self.assertFalse(
+            any(p.startswith("markdown inline code") for p in problems), problems)
+
+    def _translator(self, replies):
+        site = make_site(link_dirs=[], languages=["de"],
+                         lang_names={"de": "German"})
+        rig = FakeRig(replies)
+        return tf.Translator(site, rig), rig
+
+    def test_a_chunk_is_translated_with_its_spans_hidden_and_restored(self):
+        src = "Press `Win (Left) + Shift (Left) + F23` to remap."
+        reply = ('Drücke <tfspan i="0">i0:Win (Links) + Shift (Links) + F23'
+                 '</tfspan> zum Belegen.')
+        tr, rig = self._translator([(reply, "stop")])
+        self.assertIn("`Win (Left) + Shift (Left) + F23`",
+                      tr.translate_chunk(src, "de"))
+        self.assertNotIn("`", rig.calls[0]["messages"][-1]["content"])
+
+    def test_a_chunk_that_loses_a_markdown_span_fails_instead_of_shipping(self):
+        # ONE <p>, no blank line: subdivision cannot rescue it, so this is the
+        # terminal path -- the page fails rather than shipping lost code.
+        src = "<p>Alpha `uno` beta gamma delta epsilon zeta eta.</p>"
+        bad = "<p>Alpha uno beta gamma delta epsilon zeta eta.</p>"
+        tr, _ = self._translator([(bad, "stop")] * 3)
+        with self.assertRaises(RuntimeError) as cm:
+            tr.translate_chunk(src, "de")
+        self.assertIn("markdown inline code", str(cm.exception))
 
 
 class TestTranslateChunkMasking(unittest.TestCase):

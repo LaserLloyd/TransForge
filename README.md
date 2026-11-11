@@ -403,12 +403,26 @@ State is derived per (source, language), checked in this order:
 | `MISSING` | Sibling file does not exist | yes |
 | `UNTRACKED` | Sibling exists but has no manifest entry | only with `--force` |
 | `EDITED` | Sibling's current sha ≠ manifest `out_sha` — a human changed it | only with `--force` **and** explicit `--files` |
+| `EDITED+STALE` | Both of the above: a hand edit, and the source moved past it | only with `--force` **and** explicit `--files`, and the run prints `WARN ... replacing a HAND-EDITED sibling` |
 | `STALE` | Sibling matches the manifest, but the source sha changed | yes |
 | `DRIFT` | Source and sibling both match, but `cfg` ≠ current `cfg_hash()` (model or prompt inputs changed) | informational only; `--force` + `--files` |
 | `CURRENT` | Everything matches | no |
 
-`EDITED` is checked before `STALE`, so a hand-edited sibling stays protected
-even when its source also changed.
+`EDITED+STALE` is its own state, not `EDITED`: a hand edit that is also out of
+date is *not* current, so `status` counts it as pending work (exit 1) and the
+nightly `report` line says `N hand-edited+stale (protected)` instead of
+`All translations current`. It is never translated automatically — a plain
+`run` names the pair and the remedy rather than touching it; `--force --files`
+re-translates it and says out loud that the hand edit is being replaced (the
+old file is backed up first).
+
+`EDITED` and `EDITED+STALE` are both checked before `STALE`, so a hand-edited
+sibling stays protected even when its source also changed.
+
+Markdown inline code spans (`` `like this` ``) are protected structure, like
+`<code>`: they are masked out of the model's reach and pasted back verbatim,
+and a source span that does not survive is a structure delta (chunk retry /
+document rejection) rather than silent damage.
 
 `accept` records existing siblings as current without translating them — the way
 to adopt a tree that was translated by something else, or to bless a hand edit.

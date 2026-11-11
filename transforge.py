@@ -522,7 +522,8 @@ def sibling_path(rel_src, lang):
 
 
 def classify(site, manifest, rel_src, lang):
-    """-> (state, detail). States: MISSING, STALE, EDITED, UNTRACKED, CURRENT, DRIFT."""
+    """-> (state, detail). States: MISSING, STALE, EDITED, EDITED+STALE,
+    UNTRACKED, CURRENT, DRIFT."""
     src_abs = os.path.join(site.root, rel_src)
     out_rel = sibling_path(rel_src, lang)
     out_abs = os.path.join(site.root, out_rel)
@@ -533,9 +534,17 @@ def classify(site, manifest, rel_src, lang):
     if entry is None:
         return "UNTRACKED", src_sha
     out_sha = sha256_text(read_text(out_abs))
-    if out_sha != entry.get("out_sha"):
+    edited = out_sha != entry.get("out_sha")
+    stale = src_sha != entry.get("src_sha")
+    # Both at once is its own state, and it is the one that lied: returning
+    # EDITED here first meant the STALE branch below was never reached, so
+    # `status` reported 0 stale -- and the nightly scan "all current" -- for
+    # four days over 61 pairs that were hand-edited AND out of date.
+    if edited and stale:
+        return "EDITED+STALE", src_sha
+    if edited:
         return "EDITED", src_sha          # human touched the sibling: protect it
-    if src_sha != entry.get("src_sha"):
+    if stale:
         return "STALE", src_sha
     if entry.get("cfg") != site.cfg_hash():
         return "DRIFT", src_sha           # informational only
@@ -1338,10 +1347,21 @@ def count(text, pat):
 # The placeholder is tag-shaped because tags and attributes are the one thing
 # this model already copies reliably (link and src counts never drift), and is
 # deliberately spelled so it matches none of the STRUCTURE_CHECKS patterns.
-BLOCK_CODE_RE = re.compile(r"<pre><code[^>]*>.*?</code></pre>", re.S)
-INLINE_CODE_RE = re.compile(r"<code[^>]*>(.*?)</code>", re.S)
+#
+# Markdown backtick spans are masked the same way, and on a Markdown site they
+# are the majority of the code: the page this was found on carries 54 of them
+# against 4 HTML <code> elements. Left visible they were handed straight to the
+# model, which translated their contents (`Win (Left)` -> `Win (Links)`) and
+# sometimes dropped them into prose (`config.toml` -> config.toml), and neither
+# this masker nor STRUCTURE_CHECKS could see it. ONE pass, left to right, with
+# the HTML alternatives first: a region is masked exactly once, so a backtick
+# inside a <code> element cannot be masked a second time inside its
+# placeholder's body (which would nest placeholders and break the restore).
 CODE_SPAN_RE = re.compile(
-    r"<pre><code[^>]*>.*?</code></pre>|<code[^>]*>.*?</code>", re.S)
+    r"<pre><code[^>]*>.*?</code></pre>"      # opaque block
+    r"|<code[^>]*>(.*?)</code>"              # inline HTML: body stays readable
+    r"|(?<!`)`([^`\n]+)`(?!`)",              # inline Markdown: body stays readable
+    re.S)
 # Tolerant on the way back in: accept a dropped slash, extra whitespace, a
 # paired close, or a body the model rewrote (the body is discarded either way --
 # the ORIGINAL span is what gets pasted back).
@@ -1409,32 +1429,31 @@ def mask_code_spans(text):
     """(masked_text, spans) — every code span replaced by a <tfspan i="N">
     placeholder, keyed by index.
 
-    An INLINE span keeps its literal text inside the placeholder; a <pre> block
-    does not. That asymmetry is deliberate and was measured. A purely opaque
-    token is semantically empty, and an MT model paraphrasing a sentence simply
-    drops it -- Hy-MT2 turned "The tool is 1,660 lines of Python called
-    <code>bench-llm</code>" into "consta de 1,660 lineas de codigo Python",
-    losing the name and the span with it (inline code 1 -> 0), while the two
-    opaque placeholders in the same paragraph that sat next to content it cared
-    about survived. Leaving the text visible gives the model something it will
-    not throw away, and because restore pastes the ORIGINAL span back by index,
-    anything it does to that visible copy is discarded. <pre> blocks stay opaque:
-    they were never the ones being dropped, and inlining them would put blank
-    lines back inside a placeholder, which the subdivision fallback relies on
-    not happening.
+    An INLINE span (HTML <code> or a Markdown `backtick` span) keeps its literal
+    text inside the placeholder; a <pre> block does not. That asymmetry is
+    deliberate and was measured. A purely opaque token is semantically empty,
+    and an MT model paraphrasing a sentence simply drops it -- Hy-MT2 turned
+    "The tool is 1,660 lines of Python called <code>bench-llm</code>" into
+    "consta de 1,660 lineas de codigo Python", losing the name and the span with
+    it (inline code 1 -> 0), while the two opaque placeholders in the same
+    paragraph that sat next to content it cared about survived. Leaving the text
+    visible gives the model something it will not throw away, and because
+    restore pastes the ORIGINAL span back by index, anything it does to that
+    visible copy is discarded. <pre> blocks stay opaque: they were never the
+    ones being dropped, and inlining them would put blank lines back inside a
+    placeholder, which the subdivision fallback relies on not happening.
     """
     spans = []
 
-    def _block(m):
-        spans.append(m.group(0))
-        return f'<tfspan i="{len(spans) - 1}"/>'
-
-    def _inline(m):
+    def _span(m):
         spans.append(m.group(0))
         i = len(spans) - 1
-        return f'<tfspan i="{i}">i{i}:{m.group(1)}</tfspan>'
+        if m.group(0).startswith("<pre><code"):
+            return f'<tfspan i="{i}"/>'
+        body = m.group(1) if m.group(1) is not None else m.group(2)
+        return f'<tfspan i="{i}">i{i}:{body}</tfspan>'
 
-    return INLINE_CODE_RE.sub(_inline, BLOCK_CODE_RE.sub(_block, text)), spans
+    return CODE_SPAN_RE.sub(_span, text), spans
 
 
 def restore_code_spans(text, spans):
@@ -1524,14 +1543,59 @@ STRUCTURE_CHECKS = [
 ]
 
 
+# Markdown inline code is protected structure too, and on a Markdown site it
+# outnumbers HTML <code> by an order of magnitude. mask_code_spans() hides it
+# from the model, so a span can only go missing when the model dissolves its
+# placeholder -- which is exactly what this contract catches.
+#
+# It is a LOSSLESSNESS check, not a count equality: every source span's text
+# must still appear inside a span of the output, with the same multiplicity. A
+# span whose text is gone was translated or dropped (the 2026-11-11 damage:
+# `Win (Left) + Shift (Left) + F23` -> `Win (Links) + Shift (Links) + F23`, and
+# `config.toml` -> prose). An ADDED span is not a loss -- the corpus shows the
+# model wrapping translated terms in backticks on its own, and failing a page
+# for that would report damage that is not damage.
+MD_INLINE_CODE_RE = re.compile(r"(?<!`)`([^`\n]+)`(?!`)")
+# Fenced blocks are excluded from the count: a fence's contents are code the
+# model may reflow (and a fence with a blank line inside can straddle two
+# chunks, where a per-chunk count would otherwise see two half-fences).
+MD_FENCE_RE = re.compile(r"(?ms)^```[^\n]*\n.*?(?:^```[ \t]*$|\Z)")
+MD_STRUCTURE_CHECK = ("markdown inline code", MD_INLINE_CODE_RE)
+
+
+def md_inline_spans(text):
+    """The inner text of every Markdown inline code span, fences excluded."""
+    return MD_INLINE_CODE_RE.findall(MD_FENCE_RE.sub("", text))
+
+
+def md_code_deltas(src, out):
+    """[(name, expected, preserved)] for source Markdown spans that did not
+    survive translation verbatim. Empty list == nothing protected was lost."""
+    want, got = {}, {}
+    for t in md_inline_spans(src):
+        want[t] = want.get(t, 0) + 1
+    for t in md_inline_spans(out):
+        got[t] = got.get(t, 0) + 1
+    total = sum(want.values())
+    lost = sum(max(0, n - got.get(t, 0)) for t, n in want.items())
+    if not lost:
+        return []
+    return [("markdown inline code", total, total - lost)]
+
+
 def structure_deltas(src, out):
-    """[(name, expected, got)] for every STRUCTURE_CHECKS marker whose count
-    changed. Empty list == structurally faithful."""
+    """[(name, expected, got)] for every marker whose count changed, HTML and
+    Markdown both. Empty list == structurally faithful.
+
+    Callers pass BODY text: the frontmatter is translated field-by-field
+    through its own pipeline and is never masked, so judging a body marker
+    there would reject a page for drift nothing protects."""
     deltas = []
     for name, pat in STRUCTURE_CHECKS:
         a, b = count(src, pat), count(out, pat)
         if a != b:
             deltas.append((name, a, b))
+    deltas += md_code_deltas(src, out)
     return deltas
 
 
@@ -1540,7 +1604,13 @@ def verify_structure(src, out, lang, site):
     injected, _ = glossary_deltas(src, out, site)
     if injected:
         problems.append("glossary term injected by model: " + ", ".join(injected))
-    for name, a, b in structure_deltas(src, out):
+    # Both gates judge BODY text, so the two can never drift apart: every
+    # invariant this document is rejected for is one a chunk was retried for
+    # first. The frontmatter has its own field-by-field pipeline (and its own
+    # span drift), so it is not judged by the body contract.
+    _, src_body = split_frontmatter(src)
+    _, out_body = split_frontmatter(out)
+    for name, a, b in structure_deltas(src_body, out_body):
         problems.append(f"{name}: {a} -> {b}")
     if site.link_dirs:
         dirs = link_dirs_pattern(site)
@@ -1731,6 +1801,11 @@ def backup_existing(site, out_abs, stamp):
     shutil.copy2(out_abs, dst)
 
 
+# Job labels that mean "this run is replacing a hand edit". Named once so the
+# dry-run listing and the run loop cannot drift apart.
+FORCE_HANDEDIT_STATES = ("FORCE(EDITED)", "FORCE(EDITED+STALE)")
+
+
 def build_jobs(site, manifest, langs, files, force):
     rows = scan_site(site, manifest)
     jobs = []
@@ -1741,7 +1816,11 @@ def build_jobs(site, manifest, langs, files, force):
             continue
         if state in ("MISSING", "STALE"):
             jobs.append((rel_src, lang, state, src_sha))
-        elif state in ("UNTRACKED", "EDITED", "DRIFT", "CURRENT") and force and files:
+        elif state in ("UNTRACKED", "EDITED", "EDITED+STALE", "DRIFT",
+                       "CURRENT") and force and files:
+            # --force --files is the documented remedy, and it is the ONLY way
+            # a hand-edited sibling gets re-translated: naming the page is the
+            # explicit instruction, --force alone never sweeps these up.
             jobs.append((rel_src, lang, f"FORCE({state})", src_sha))
         elif state == "UNTRACKED" and force and not files:
             jobs.append((rel_src, lang, "FORCE(UNTRACKED)", src_sha))
@@ -1769,20 +1848,35 @@ def cmd_run(args, sites):
     prune_manifest(manifest, rows)
     if args.limit:
         jobs = jobs[: args.limit]
+    # In scope, but not a job without --force --files: a hand edit the source
+    # has moved past. It is NOT current, so it must be named rather than
+    # reported as "all current" -- that wording is what hid 61 of them.
+    protected = [(rel, lang) for (rel, lang), (state, _) in sorted(rows.items())
+                 if state == "EDITED+STALE" and lang in langs
+                 and (not files or rel in files)]
     if not jobs:
         # Reachable only with a NON-empty match set: resolve_files() has already
         # exited 2 on a --files spec that named no source page, so "all current"
         # can no longer be printed over an empty selection.
         scope = (", ".join(files) if files else f"site {site.name}")
-        print(f"nothing to do — all requested siblings are current ({scope}, "
-              + ", ".join(langs) + ")")
+        if protected:
+            print(f"nothing to auto-translate ({scope}, " + ", ".join(langs) + "); "
+                  f"{len(protected)} hand-edited sibling(s) are out of date "
+                  f"(protected — re-translate with --force --files): "
+                  + ", ".join(f"{lang} {rel}" for rel, lang in protected))
+        else:
+            print(f"nothing to do — all requested siblings are current ({scope}, "
+                  + ", ".join(langs) + ")")
         return 0
     print(f"{len(jobs)} job(s): "
           + ", ".join(sorted({j[2] for j in jobs}))
           + f" | model {site.model}")
     if args.dry_run:
         for rel_src, lang, state, _ in jobs:
-            print(f"  would translate [{state}] {rel_src} -> {sibling_path(rel_src, lang)}")
+            note = (" — replacing a HAND-EDITED sibling; it is backed up first"
+                    if state in FORCE_HANDEDIT_STATES else "")
+            print(f"  would translate [{state}] {rel_src} -> "
+                  f"{sibling_path(rel_src, lang)}{note}")
         return 0
 
     rig = Rig(site)
@@ -1860,14 +1954,20 @@ def cmd_run(args, sites):
         if lease_gate():
             with lock:
                 results["leased"] += 1
-            print(f"SKIP [{state:>16}] {lang} {rel_src}: rig leased by "
+            print(f"SKIP [{state:>18}] {lang} {rel_src}: rig leased by "
                   f"'{lease_state.get('holder', '?')}' — backing off", file=sys.stderr)
             return
+        if state in FORCE_HANDEDIT_STATES:
+            # Never a silent replacement: the operator named this page with
+            # --force --files, so say what that is about to discard.
+            print(f"WARN [{state:>18}] {lang} {rel_src}: replacing a HAND-EDITED "
+                  f"sibling — the hand edit is not carried over (the current "
+                  f"file is backed up first)", file=sys.stderr)
         try:
             source_text = read_text(src_abs)
             out_text, recovered_via = translate_with_recovery(
                 site, rig, source_text, lang,
-                log=lambda m: print(f"RETRY[{state:>16}] {lang} {rel_src}: {m}",
+                log=lambda m: print(f"RETRY[{state:>18}] {lang} {rel_src}: {m}",
                                     file=sys.stderr))
             with lock:
                 backup_existing(site, out_abs, stamp)
@@ -1885,11 +1985,11 @@ def cmd_run(args, sites):
                 if recovered_via:
                     results["recovered"] = results.get("recovered", 0) + 1
                 manifest.save()
-            print(f"OK   [{state:>16}] {lang} {rel_src} ({dur:.0f}s)"
+            print(f"OK   [{state:>18}] {lang} {rel_src} ({dur:.0f}s)"
                   + (f" [recovered_via: {recovered_via}]" if recovered_via else ""))
             _, increased = glossary_deltas(source_text, out_text, site)
             if increased:
-                print(f"WARN [{state:>16}] {lang} {rel_src}: glossary terms used "
+                print(f"WARN [{state:>18}] {lang} {rel_src}: glossary terms used "
                       "more often than the source (spot-check for bleed): "
                       + ", ".join(increased), file=sys.stderr)
         except QuotaExhausted as e:
@@ -1897,7 +1997,7 @@ def cmd_run(args, sites):
                 results["quota"] = results.get("quota", 0) + 1
                 lease_state["stop"] = True
                 lease_state["holder"] = "plan quota (HTTP 402)"
-            print(f"STOP [{state:>16}] {lang} {rel_src}: {e}", file=sys.stderr)
+            print(f"STOP [{state:>18}] {lang} {rel_src}: {e}", file=sys.stderr)
         except RigLeased as e:
             # A mid-run lease refusal is the lease gate firing late: defer the
             # page (not a failure), stop starting new ones, exit 6.
@@ -1905,13 +2005,13 @@ def cmd_run(args, sites):
                 results["leased"] += 1
                 lease_state["stop"] = True
                 lease_state["holder"] = e.lease.get("holder") or "?"
-            print(f"SKIP [{state:>16}] {lang} {rel_src}: rig leased by "
+            print(f"SKIP [{state:>18}] {lang} {rel_src}: rig leased by "
                   f"'{e.lease.get('holder') or '?'}' [{e.lease.get('kind') or '?'}] "
                   f"— backing off", file=sys.stderr)
         except Exception as e:
             with lock:
                 results["fail"] += 1
-            print(f"FAIL [{state:>16}] {lang} {rel_src}: {e}", file=sys.stderr)
+            print(f"FAIL [{state:>18}] {lang} {rel_src}: {e}", file=sys.stderr)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
         list(ex.map(one, jobs))
@@ -2057,7 +2157,11 @@ def resolve_files(site, specs):
 
 
 # ------------------------------------------------------------ other cmds
-STATE_ORDER = ["MISSING", "STALE", "EDITED", "UNTRACKED", "DRIFT", "CURRENT"]
+STATE_ORDER = ["MISSING", "STALE", "EDITED", "EDITED+STALE", "UNTRACKED",
+               "DRIFT", "CURRENT"]
+# Wide enough for the longest state name so the header and the rows stay in
+# the same columns.
+STATE_W = max(9, max(len(s) for s in STATE_ORDER)) if STATE_ORDER else 9
 
 
 def cmd_status(args, sites):
@@ -2073,19 +2177,29 @@ def cmd_status(args, sites):
         n_src = len({k[0] for k in rows})
         print(f"site {site.name}: {n_src} source pages x {len(site.languages)} "
               f"languages | model {site.model}")
-        print(f"  {'lang':6} " + " ".join(f"{s.lower():>9}" for s in STATE_ORDER))
+        print(f"  {'lang':6} " + " ".join(f"{s.lower():>{STATE_W}}" for s in STATE_ORDER))
         for lang in site.languages:
             c = counts.get(lang, {s: 0 for s in STATE_ORDER})
-            print(f"  {lang:6} " + " ".join(f"{c[s]:>9}" for s in STATE_ORDER))
+            print(f"  {lang:6} " + " ".join(f"{c[s]:>{STATE_W}}" for s in STATE_ORDER))
         todo = sum(c["MISSING"] + c["STALE"] for c in counts.values())
-        if todo:
+        stale_edited = sum(c["EDITED+STALE"] for c in counts.values())
+        if todo or stale_edited:
             exit_code = 1
             if args.verbose:
                 for (rel_src, lang), (state, _) in sorted(rows.items()):
-                    if state in ("MISSING", "STALE", "EDITED"):
-                        print(f"    {state:9} {lang} {rel_src}")
-        print(f"  -> {todo} sibling(s) need translation"
-              + ("" if todo else " — all current"))
+                    if state in ("MISSING", "STALE", "EDITED+STALE"):
+                        print(f"    {state:{STATE_W}} {lang} {rel_src}")
+        # Never print "all current" while a pair is out of date, whatever
+        # protects it: that exact wording hid 61 stale pairs for four days.
+        if todo:
+            print(f"  -> {todo} sibling(s) need translation")
+        elif stale_edited:
+            print("  -> 0 sibling(s) need automatic translation")
+        else:
+            print("  -> 0 sibling(s) need translation — all current")
+        if stale_edited:
+            print(f"  -> {stale_edited} hand-edited sibling(s) are out of date too "
+                  f"(protected — re-translate with --force --files)")
     return exit_code
 
 
@@ -2096,7 +2210,7 @@ def cmd_plan(args, sites):
     files = resolve_files(site, args.files)
     jobs, _ = build_jobs(site, manifest, langs, files, args.force)
     for rel_src, lang, state, _ in jobs:
-        print(f"{state:>16} {lang} {rel_src} -> {sibling_path(rel_src, lang)}")
+        print(f"{state:>18} {lang} {rel_src} -> {sibling_path(rel_src, lang)}")
     scope = (", ".join(files) if files else f"site {site.name}")
     print(f"{len(jobs)} job(s) ({scope}, " + ", ".join(langs) + ")")
     return 0
@@ -2118,7 +2232,8 @@ def cmd_accept(args, sites):
             if not os.path.isfile(out_abs):
                 continue
             state, _ = classify(site, manifest, rel_src, lang)
-            if state in ("UNTRACKED", "EDITED", "STALE") or (args.all and state != "CURRENT"):
+            if state in ("UNTRACKED", "EDITED", "EDITED+STALE", "STALE") \
+                    or (args.all and state != "CURRENT"):
                 manifest.set(rel_src, lang, {
                     "src_sha": src_sha,
                     "out_sha": sha256_text(read_text(out_abs)),
@@ -2251,6 +2366,7 @@ def cmd_report(args, sites):
     lines = ["## Translation scan (transforge)",
              f"- timestamp: {now_iso()}"]
     total_todo = 0
+    total_protected = 0
     for site in sites.values():
         manifest = Manifest(site.name)
         try:
@@ -2262,18 +2378,35 @@ def cmd_report(args, sites):
         missing = [(k, v) for k, v in rows.items() if v[0] == "MISSING"]
         stale = [(k, v) for k, v in rows.items() if v[0] == "STALE"]
         edited = [(k, v) for k, v in rows.items() if v[0] == "EDITED"]
+        # Hand-edited AND out of date: protected from a plain run, but NOT
+        # current. Folding these into "hand-edited (protected)" is what let
+        # this scan report "all current" from 11-07 to 11-11 over 61 pairs.
+        stale_edited = [(k, v) for k, v in rows.items() if v[0] == "EDITED+STALE"]
         untracked = [(k, v) for k, v in rows.items() if v[0] == "UNTRACKED"]
         total_todo += len(missing) + len(stale)
+        total_protected += len(stale_edited)
         lines.append(f"- **{site.name}**: {len(rows)} pairs — "
                      f"{len(missing)} missing, {len(stale)} stale, "
                      f"{len(edited)} hand-edited (protected), "
+                     f"{len(stale_edited)} hand-edited+stale (protected), "
                      f"{len(untracked)} untracked")
         for (rel_src, lang), _ in sorted(missing + stale)[:40]:
             state = rows[(rel_src, lang)][0]
             lines.append(f"  - {state} {lang}: {rel_src}")
-    lines.append(f"- Fix: `transforge run --site <name>` (local model, no cloud). "
-                 f"{total_todo} job(s) pending." if total_todo
-                 else "- All translations current. Nothing to do.")
+        for (rel_src, lang), _ in sorted(stale_edited)[:40]:
+            lines.append(f"  - EDITED+STALE {lang}: {rel_src} "
+                         f"(out of date; protected, re-translate deliberately)")
+    if total_todo:
+        lines.append(f"- Fix: `transforge run --site <name>` (local model, no cloud). "
+                     f"{total_todo} job(s) pending.")
+    if total_protected:
+        lines.append(f"- {total_protected} hand-edited sibling(s) are ALSO out of "
+                     f"date. A plain run will not touch them: re-translate with "
+                     f"`transforge run --site <name> --force --files <slug> "
+                     f"--langs <lang>`.")
+    if not total_todo and not total_protected:
+        lines.append("- All translations current. Nothing to do.")
+
     text = "\n".join(lines) + "\n"
     if args.append:
         path = os.path.expanduser(args.append)

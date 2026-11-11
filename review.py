@@ -36,7 +36,8 @@ Config (~/.config/transforge/config.toml):
 Behavior:
   - Only tracked, pipeline-produced siblings are reviewed (CURRENT/DRIFT).
     MISSING/STALE pages must be translated first; UNTRACKED must be accepted.
-  - Hand-edited (EDITED) siblings are skipped unless --include-edited AND the
+  - Hand-edited (EDITED, and EDITED+STALE -- a hand edit the source has since
+    moved past) siblings are skipped unless --include-edited AND the
     hand-edited region provably lies outside every reviewed section.
   - A reply that fails to parse, changes structure, or injects glossary terms
     is discarded: the original text is kept and a WARN is printed. A failed
@@ -448,23 +449,23 @@ def cmd_review(args, sites):
                 stats["skipped"] += 1
                 continue
             cur_text = tfmod.read_text(out_abs)
-            if state == "EDITED":
+            if state in ("EDITED", "EDITED+STALE"):
                 if not args.include_edited:
-                    print(f"skip [EDITED] {lang} {rel_src}: hand-edited "
+                    print(f"skip [{state}] {lang} {rel_src}: hand-edited "
                           "(use --include-edited)", file=sys.stderr)
                     stats["skipped"] += 1
                     stats["edited"] += 1
                     continue
                 overlap = edited_overlap(site, rc, out_rel, cur_text)
                 if overlap is None:
-                    print(f"REFUSE [EDITED] {lang} {rel_src}: no backup to "
+                    print(f"REFUSE [{state}] {lang} {rel_src}: no backup to "
                           "prove the hand-edit is outside reviewed sections",
                           file=sys.stderr)
                     stats["skipped"] += 1
                     stats["edited"] += 1
                     continue
                 if overlap:
-                    print(f"REFUSE [EDITED] {lang} {rel_src}: hand-edit "
+                    print(f"REFUSE [{state}] {lang} {rel_src}: hand-edit "
                           "overlaps reviewed section(s): "
                           + ", ".join(overlap), file=sys.stderr)
                     stats["skipped"] += 1
