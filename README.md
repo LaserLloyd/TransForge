@@ -533,6 +533,55 @@ Internal links are rewritten deterministically **after** the model runs, never
 by it: `/projects/foo/` becomes `/ja/projects/foo/` only when
 `content/projects/foo.ja.md` (or `<pages_dir>/foo.ja.md`) exists on disk.
 
+## String catalogs (YAML / JSON)
+
+Pages are not the only thing a site translates: a web app's button labels, a
+data file's column names or a tooltip text live in YAML or JSON. A site can list
+such files as **string catalogs**; `run`, `plan`, `status` and `report` treat
+them like pages.
+
+```toml
+[sites.mysite]
+# a TOML file under the site root with [[catalog]] entries (the site owns the list) ...
+catalog_index = "content/i18n/catalogs.toml"
+# ... and/or inline entries:
+[[sites.mysite.catalogs]]
+source  = "content/i18n/ui.en.yaml"          # the English file (.yaml, .yml or .json)
+out     = "content/i18n/ui.{lang}.yaml"      # one file per language
+select  = ["/*/text"]                        # JSON Pointers; "*" = any one key or list index
+skip_if = { class = "legal" }                # never translate a string whose parent has class: legal
+```
+
+Only the strings the `select` pointers reach are ever sent to the model, one
+string per request. The out file is YAML:
+
+```yaml
+strings:
+  /ui.save/text: {src: 3f1c9a0b7d2e4c55, text: "保存"}
+  /ui.legal/text: {src: 9a0e..., text: "...", lock: true}
+```
+
+- `src` is `sha256(english)[:16]`. A string whose `src` matches is never sent
+  again; a changed English string is re-translated alone; a removed one is
+  dropped. The file is rewritten after every string, so a cut-off run keeps its
+  progress.
+- `lock: true` protects a hand fix; `status` reports it when its English moves.
+- `status` / `plan` print `MISSING(n)` / `STALE(n)` / `CURRENT` per catalog and
+  language in the usual `STATE lang source -> out` shape, so the nightly queue
+  picks catalogs up; `run --files <catalog source>` translates just that one.
+- Each string is verified: `{placeholders}`, link targets and URLs, HTML tag
+  names and digit runs must survive (Arabic-Indic and full-width digits count),
+  no new lines, a sane length, and the target script for ja/zh/ar/ko when the
+  English has at least three words. A failing string is retried at a lower
+  temperature; one that still fails is left out (the site shows English for
+  it) and the run exits 1.
+- A catalog entry that is malformed or points outside the site root is skipped
+  with a warning; it never stops the page run.
+
+The site decides what a missing or stale string looks like; the intended
+contract is "use the translation only while its `src` equals the hash of the
+current English text, else show the English".
+
 ## Exit codes
 
 | Code | Meaning |

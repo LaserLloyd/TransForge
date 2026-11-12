@@ -67,8 +67,10 @@ import urllib.request
 
 import yaml
 
-CONFIG_PATH = os.path.expanduser("~/.config/transforge/config.toml")
-STATE_DIR = os.path.expanduser("~/.local/state/transforge")
+# TRANSFORGE_CONFIG / TRANSFORGE_STATE_DIR point a run at another config and manifest (a scratch
+# copy of a site must never write the live site's manifest).
+CONFIG_PATH = os.path.expanduser(os.environ.get("TRANSFORGE_CONFIG") or "~/.config/transforge/config.toml")
+STATE_DIR = os.path.expanduser(os.environ.get("TRANSFORGE_STATE_DIR") or "~/.local/state/transforge")
 
 # StudioForge API key, sent as `Authorization: Bearer <key>` on EVERY request
 # (chat, models, status, leases, load/unload). Resolution order, first hit wins:
@@ -317,6 +319,8 @@ class SiteConfig:
         self.translate_fields = merged.get("translate_fields", [])
         self.list_fields = set(merged.get("list_fields", []))
         self.style = merged.get("style", {})
+        self.catalogs = list(merged.get("catalogs") or [])
+        self.catalog_index = merged.get("catalog_index") or ""
         for k in ("endpoint", "model", "concurrency", "ctx_per_slot",
                   "temperature", "api_timeout", "priority", "disable_thinking",
                   "prompt_template", "max_tokens_fm", "max_tokens_fm_retry",
@@ -1941,6 +1945,391 @@ def translate_with_recovery(site, rig, source_text, lang, make_translator=None,
                        + "): " + "; ".join(problems))
 
 
+# ------------------------------------------------------------ string catalogs
+# 2026-11-12 (MakoBench i18n). A page is translated whole; a STRING CATALOG is a
+# YAML/JSON file whose selected string leaves are translated one by one into a
+# per-language catalog file. That is what a site needs for UI strings, column
+# names, explainer texts and banners that live in data files and templates, not
+# in Markdown pages -- and for files that also hold data the translator must
+# never see (a score board): only the selected leaves are ever sent.
+#
+# Declared inline (`[[sites.X.catalogs]]`) and/or in a TOML file the SITE owns
+# (`catalog_index = "path/under/root.toml"`, entries `[[catalog]]`):
+#   source  = "content/x/explainers.yaml"            (.yaml/.yml/.json)
+#   out     = "content/x/i18n/explainers.{lang}.yaml"
+#   select  = ["/*/title", "/*/short"]   JSON Pointer; "*" = any one key/index
+#   skip_if = {class = "legal"}          optional: skip a leaf whose parent
+#                                        mapping has that field = that value
+# Out file: {source, lang, strings: {pointer: {src: sha16(EN), text, [lock]}}}.
+# A string whose EN hash is unchanged is never re-sent; a changed one is re-sent
+# alone; a removed one is dropped; `lock: true` (a hand fix) is never replaced.
+class CatalogError(ValueError):
+    pass
+
+
+def make_pointer(parts):
+    return "".join("/" + str(p).replace("~", "~0").replace("/", "~1") for p in parts)
+
+
+def split_pointer(ptr):
+    if not ptr.startswith("/"):
+        raise CatalogError(f"pointer must start with '/': {ptr!r}")
+    return [p.replace("~1", "/").replace("~0", "~") for p in ptr[1:].split("/")]
+
+
+def select_strings(doc, patterns, skip_if=None):
+    """[(pointer, text)] for every non-empty string leaf matched by any pattern,
+    in document order (first pattern match wins; no duplicates)."""
+    skip_if = skip_if or {}
+    found = {}
+
+    def walk(node, pat, path, parent):
+        if not pat:
+            if isinstance(node, str) and node.strip():
+                if skip_if and isinstance(parent, dict) and any(
+                        parent.get(k) == v for k, v in skip_if.items()):
+                    return
+                found.setdefault(make_pointer(path), node)
+            return
+        head, rest = pat[0], pat[1:]
+        if isinstance(node, dict):
+            items = list(node.items()) if head == "*" else (
+                [(head, node[head])] if head in node else [])
+            for k, v in items:
+                walk(v, rest, path + [k], node)
+        elif isinstance(node, list):
+            if head == "*":
+                for i, v in enumerate(node):
+                    walk(v, rest, path + [i], node)
+            elif head.isdigit() and int(head) < len(node):
+                walk(node[int(head)], rest, path + [int(head)], node)
+
+    order = []
+    for pat in patterns:
+        before = set(found)
+        walk(doc, split_pointer(pat), [], None)
+        order += [p for p in found if p not in before]
+    # document order: re-walk the whole document once and sort by first visit
+    pos = {}
+
+    def number(node, path):
+        pos.setdefault(make_pointer(path), len(pos))
+        if isinstance(node, dict):
+            for k, v in node.items():
+                number(v, path + [k])
+        elif isinstance(node, list):
+            for i, v in enumerate(node):
+                number(v, path + [i])
+
+    number(doc, [])
+    return [(p, found[p]) for p in sorted(order, key=lambda p: pos.get(p, 0))]
+
+
+def string_sha(text):
+    return sha256_text(text)[:16]
+
+
+def _load_data(path):
+    with open(path, encoding="utf-8") as f:
+        if path.endswith(".json"):
+            return json.load(f)
+        return yaml.safe_load(f)
+
+
+def _check_spec(site, raw, where):
+    if not isinstance(raw, dict):
+        raise CatalogError(f"{where}: not a table")
+    src, out, sel = raw.get("source"), raw.get("out"), raw.get("select")
+    if not (isinstance(src, str) and src and isinstance(out, str) and out):
+        raise CatalogError(f"{where}: needs source and out")
+    if "{lang}" not in out:
+        raise CatalogError(f"{where}: out must contain {{lang}}")
+    if not (isinstance(sel, list) and sel and all(isinstance(s, str) for s in sel)):
+        raise CatalogError(f"{where}: select must be a non-empty list of pointers")
+    for s in sel:
+        split_pointer(s)
+    for rel in (src, out.replace("{lang}", "xx")):
+        if os.path.isabs(rel) or not under_root(os.path.join(site.root, rel), site.root):
+            raise CatalogError(f"{where}: {rel!r} must be a path under the site root")
+    if not src.endswith((".yaml", ".yml", ".json")):
+        raise CatalogError(f"{where}: source must be .yaml, .yml or .json")
+    skip = raw.get("skip_if") or {}
+    if not isinstance(skip, dict):
+        raise CatalogError(f"{where}: skip_if must be a table")
+    return {"source": os.path.normpath(src), "out": os.path.normpath(out),
+            "select": list(sel), "skip_if": dict(skip)}
+
+
+def catalog_specs(site):
+    """Every valid catalog of the site (inline + catalog_index). A bad entry is
+    reported on stderr and skipped: it must never stop the page translations."""
+    raws = [(c, f"site {site.name} catalogs[{i}]")
+            for i, c in enumerate(site.catalogs or [])]
+    idx = site.catalog_index
+    for rel in ([idx] if isinstance(idx, str) else list(idx or [])):
+        if not rel:
+            continue
+        path = os.path.join(site.root, rel)
+        try:
+            with open(path, "rb") as f:
+                doc = tomllib.load(f)
+        except (OSError, tomllib.TOMLDecodeError) as e:
+            print(f"catalog index {rel} unreadable ({type(e).__name__}) - skipped",
+                  file=sys.stderr)
+            continue
+        raws += [(c, f"{rel} catalog[{i}]") for i, c in enumerate(doc.get("catalog") or [])]
+    out, seen = [], set()
+    for raw, where in raws:
+        try:
+            spec = _check_spec(site, raw, where)
+        except CatalogError as e:
+            print(f"catalog skipped: {e}", file=sys.stderr)
+            continue
+        key = (spec["source"], spec["out"])
+        if key not in seen:
+            seen.add(key)
+            out.append(spec)
+    return out
+
+
+def catalog_out_rel(spec, lang):
+    return spec["out"].replace("{lang}", lang)
+
+
+def read_catalog_out(path):
+    """{pointer: entry}; a missing or unreadable file is an empty catalog."""
+    try:
+        doc = _load_data(path) if os.path.isfile(path) else None
+    except (OSError, ValueError, yaml.YAMLError):
+        print(f"catalog {path} unreadable - rebuilding it", file=sys.stderr)
+        doc = None
+    strings = (doc or {}).get("strings") if isinstance(doc, dict) else None
+    if not isinstance(strings, dict):
+        return {}
+    return {k: v for k, v in strings.items()
+            if isinstance(k, str) and isinstance(v, dict) and isinstance(v.get("text"), str)}
+
+
+def write_catalog_out(site, spec, lang, order, entries):
+    path = os.path.join(site.root, catalog_out_rel(spec, lang))
+    os.makedirs(os.path.dirname(path) or site.root, exist_ok=True)
+    strings = {p: entries[p] for p in order if p in entries}
+    head = (f"# Written by TransForge from {spec['source']} ({lang}). Machine file: a string\n"
+            "# is re-translated when its English text changes (src = hash of that text).\n"
+            "# To fix one by hand, edit its text AND add `lock: true` (then TransForge never\n"
+            "# replaces it; `transforge status` reports it when the English moves on).\n")
+    body = yaml.safe_dump({"source": spec["source"], "lang": lang, "strings": strings},
+                          allow_unicode=True, sort_keys=False, width=100000)
+    write_atomic(path, head + body)
+
+
+def catalog_state(site, spec, lang, force=False):
+    """-> {state, total, pending [(ptr, text)], keep {ptr: entry}, locked_stale,
+    dirty, error}. state: MISSING / STALE / CURRENT / ERROR."""
+    src_abs = os.path.join(site.root, spec["source"])
+    try:
+        doc = _load_data(src_abs)
+    except (OSError, ValueError, yaml.YAMLError) as e:
+        return {"state": "ERROR", "error": f"{spec['source']}: {type(e).__name__}",
+                "total": 0, "pending": [], "keep": {}, "locked_stale": [],
+                "order": [], "dirty": False}
+    strings = select_strings(doc, spec["select"], spec["skip_if"])
+    out_abs = os.path.join(site.root, catalog_out_rel(spec, lang))
+    have = read_catalog_out(out_abs)
+    pending, keep, locked_stale = [], {}, []
+    for ptr, text in strings:
+        e = have.get(ptr)
+        if e and e.get("lock"):
+            keep[ptr] = e
+            if e.get("src") != string_sha(text):
+                locked_stale.append(ptr)
+        elif e and e.get("src") == string_sha(text) and not force:
+            keep[ptr] = e
+        else:
+            pending.append((ptr, text))
+    order = [p for p, _ in strings]
+    dirty = set(have) != set(keep) or not os.path.isfile(out_abs)
+    state = ("MISSING" if not os.path.isfile(out_abs) and pending
+             else "STALE" if pending else "CURRENT")
+    return {"state": state, "total": len(strings), "pending": pending, "keep": keep,
+            "locked_stale": locked_stale, "order": order, "dirty": dirty, "error": None}
+
+
+def _catalog_selected(spec, files):
+    return not files or spec["source"] in files
+
+
+def catalog_pending(site, langs, files=None):
+    return sum(len(catalog_state(site, s, l)["pending"])
+               for s in catalog_specs(site) if _catalog_selected(s, files) for l in langs)
+
+
+def print_catalog_plan(site, langs, files, force):
+    n = 0
+    for spec in catalog_specs(site):
+        if not _catalog_selected(spec, files):
+            continue
+        for lang in langs:
+            st = catalog_state(site, spec, lang, force=force and bool(files))
+            if st["pending"]:
+                n += 1
+                print(f"{st['state'] + '(' + str(len(st['pending'])) + ')':>18} {lang} "
+                      f"{spec['source']} -> {catalog_out_rel(spec, lang)}")
+    return n
+
+
+# --- one string: prompt, verify, retry
+PLACEHOLDER_RE = re.compile(r"\{[A-Za-z_][A-Za-z0-9_]*\}")
+MD_LINK_TARGET_RE = re.compile(r"\]\(([^()\s]+)\)")
+URL_RE = re.compile(r"https?://[^\s)\"'<>]+")
+TAG_NAME_RE = re.compile(r"</?([A-Za-z][A-Za-z0-9]*)\b[^<>]*>")
+DIGITS_RE = re.compile(r"\d+")
+_DIGIT_MAP = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹０１２３４５６７８９",
+                           "012345678901234567890123456789")
+
+
+def _multiset(items):
+    d = {}
+    for x in items:
+        d[x] = d.get(x, 0) + 1
+    return d
+
+
+def string_targets(text):
+    return MD_LINK_TARGET_RE.findall(text) + [t for _, t in attr_targets(text)]
+
+
+def restore_string_targets(src, out):
+    """Markdown link targets and href/src values are copied from the source by
+    position (same doctrine as restore_link_targets); a count mismatch is left
+    for string_problems to report."""
+    want = MD_LINK_TARGET_RE.findall(src)
+    if want and len(MD_LINK_TARGET_RE.findall(out)) == len(want):
+        it = iter(want)
+        out = MD_LINK_TARGET_RE.sub(lambda m: f"]({next(it)})", out)
+    return restore_link_targets(src, out)
+
+
+def string_problems(src, out, lang):
+    problems = []
+    if not out.strip():
+        return ["empty translation"]
+    for name, rx in (("placeholders", PLACEHOLDER_RE), ("link targets", MD_LINK_TARGET_RE),
+                     ("urls", URL_RE), ("tags", TAG_NAME_RE)):
+        a, b = _multiset(rx.findall(src)), _multiset(rx.findall(out))
+        if a != b:
+            problems.append(f"{name}: {sorted(a)} -> {sorted(b)}")
+    want = _multiset(DIGITS_RE.findall(src))
+    got = _multiset(DIGITS_RE.findall(out.translate(_DIGIT_MAP)))
+    lost = [d for d, n in want.items() if got.get(d, 0) < n]
+    if lost:
+        problems.append("numbers lost: " + ", ".join(sorted(lost)))
+    if "\n" not in src and "\n" in out.strip():
+        problems.append("added lines (commentary?)")
+    if len(out) > 4 * len(src) + 40:
+        problems.append(f"output too long ({len(out)} vs {len(src)})")
+    if "tfspan" in out and "tfspan" not in src:
+        problems.append("placeholder markup leaked")
+    words = re.findall(r"[A-Za-z]{3,}", PLACEHOLDER_RE.sub("", src))
+    script_re = SCRIPT_CHECKS.get(lang)
+    if script_re and len(words) >= 3 and not script_re.search(out):
+        problems.append(f"no {lang} script characters (echoed?)")
+    return problems
+
+
+def translate_string(site, rig, text, lang):
+    """-> translated text (verified). Raises RuntimeError after the retries."""
+    tr = Translator(site, rig)
+    out = restore_string_targets(text, tr.translate_text(text, lang))
+    problems = string_problems(text, out, lang)
+    for i in range(max(0, int(site.retry_on_verify_fail or 0))):
+        if not problems:
+            break
+        extra = dict(site.extra_params or {})
+        extra["seed"] = 2000 + i
+        variant = site_variant(site, temperature=min(site.temperature, 0.2),
+                               extra_params=extra)
+        out = restore_string_targets(text, Translator(variant, rig).translate_text(text, lang))
+        problems = string_problems(text, out, lang)
+    if problems:
+        raise RuntimeError("; ".join(problems))
+    return out
+
+
+def run_catalogs(site, rig, langs, files=None, force=False, workers=1,
+                 gate=None, stamp=None):
+    """Translate every pending catalog string. Saves after every string, so a
+    budget cut keeps what finished. -> {ok, fail, leased, locked_stale}."""
+    res = {"ok": 0, "fail": 0, "leased": 0, "locked_stale": 0}
+    lock = threading.Lock()
+    tasks, books = [], {}
+    for spec in catalog_specs(site):
+        if not _catalog_selected(spec, files):
+            continue
+        for lang in langs:
+            st = catalog_state(site, spec, lang, force=force and bool(files))
+            if st["error"]:
+                print(f"FAIL [   CATALOG] {lang} {st['error']}", file=sys.stderr)
+                res["fail"] += 1
+                continue
+            res["locked_stale"] += len(st["locked_stale"])
+            for ptr in st["locked_stale"]:
+                print(f"WARN [   CATALOG] {lang} {spec['source']} {ptr}: locked by hand "
+                      "but the English changed (edit it, or remove `lock`)", file=sys.stderr)
+            book = {"spec": spec, "lang": lang, "order": st["order"], "entries": dict(st["keep"])}
+            books[(spec["source"], spec["out"], lang)] = book
+            if st["dirty"] and not st["pending"]:
+                write_catalog_out(site, spec, lang, book["order"], book["entries"])
+            for ptr, text in st["pending"]:
+                tasks.append((book, ptr, text))
+    stop = {"v": False}
+
+    def one(task):
+        book, ptr, text = task
+        spec, lang = book["spec"], book["lang"]
+        with lock:
+            if stop["v"]:
+                res["leased"] += 1
+                return
+        if gate and gate():
+            with lock:
+                stop["v"] = True
+                res["leased"] += 1
+            return
+        try:
+            out = translate_string(site, rig, text, lang)
+        except RigLeased:
+            with lock:
+                stop["v"] = True
+                res["leased"] += 1
+            return
+        except QuotaExhausted:
+            with lock:
+                stop["v"] = True
+                res["quota"] = res.get("quota", 0) + 1
+            return
+        except Exception as e:
+            with lock:
+                res["fail"] += 1
+            print(f"FAIL [   CATALOG] {lang} {spec['source']} {ptr}: {e}", file=sys.stderr)
+            return
+        with lock:
+            book["entries"][ptr] = {"src": string_sha(text), "text": out}
+            write_catalog_out(site, spec, lang, book["order"], book["entries"])
+            res["ok"] += 1
+        print(f"OK   [   CATALOG] {lang} {spec['source']} {ptr}")
+
+    if tasks:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+            list(ex.map(one, tasks))
+    # final write: also drops removed keys of a book whose pending strings all failed
+    for book in books.values():
+        if book["entries"] or os.path.isfile(
+                os.path.join(site.root, catalog_out_rel(book["spec"], book["lang"]))):
+            write_catalog_out(site, book["spec"], book["lang"], book["order"], book["entries"])
+    return res
+
+
 # --------------------------------------------------------------- run logic
 def backup_existing(site, out_abs, stamp):
     if not os.path.isfile(out_abs):
@@ -1998,13 +2387,14 @@ def cmd_run(args, sites):
     prune_manifest(manifest, rows)
     if args.limit:
         jobs = jobs[: args.limit]
+    cat_pending = catalog_pending(site, langs, files)
     # In scope, but not a job without --force --files: a hand edit the source
     # has moved past. It is NOT current, so it must be named rather than
     # reported as "all current" -- that wording is what hid 61 of them.
     protected = [(rel, lang) for (rel, lang), (state, _) in sorted(rows.items())
                  if state == "EDITED+STALE" and lang in langs
                  and (not files or rel in files)]
-    if not jobs:
+    if not jobs and not cat_pending:
         # Reachable only with a NON-empty match set: resolve_files() has already
         # exited 2 on a --files spec that named no source page, so "all current"
         # can no longer be printed over an empty selection.
@@ -2020,6 +2410,7 @@ def cmd_run(args, sites):
         return 0
     print(f"{len(jobs)} job(s): "
           + ", ".join(sorted({j[2] for j in jobs}))
+          + (f" + {cat_pending} catalog string(s)" if cat_pending else "")
           + f" | model {site.model}")
     if args.dry_run:
         for rel_src, lang, state, _ in jobs:
@@ -2027,6 +2418,7 @@ def cmd_run(args, sites):
                     if state in FORCE_HANDEDIT_STATES else "")
             print(f"  would translate [{state}] {rel_src} -> "
                   f"{sibling_path(rel_src, lang)}{note}")
+        print_catalog_plan(site, langs, files, args.force)
         return 0
 
     rig = Rig(site)
@@ -2166,6 +2558,17 @@ def cmd_run(args, sites):
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
         list(ex.map(one, jobs))
     manifest.save()
+    if cat_pending and not lease_state["stop"]:
+        cres = run_catalogs(site, rig, langs, files=files, force=args.force,
+                            workers=workers, gate=lease_gate)
+        print(f"catalogs: {cres['ok']} string(s) ok, {cres['fail']} failed (English "
+              f"kept for those), {cres['leased']} deferred")
+        results["fail"] += cres["fail"]
+        results["leased"] += cres["leased"]
+        if cres.get("quota"):
+            results["quota"] = results.get("quota", 0) + cres["quota"]
+    elif cat_pending:
+        results["leased"] += cat_pending
     dur = time.time() - t_start
     print(f"done: {results['ok']} ok"
           + (f" ({results['recovered']} self-recovered)" if results.get("recovered") else "")
@@ -2261,7 +2664,7 @@ def resolve_files(site, specs):
     """
     if not specs:
         return None
-    sources = discover_sources(site)
+    sources = discover_sources(site) + sorted({c["source"] for c in catalog_specs(site)})
     by_rel = {r: r for r in sources}
     by_base = {}
     by_stem = {}
@@ -2350,6 +2753,23 @@ def cmd_status(args, sites):
         if stale_edited:
             print(f"  -> {stale_edited} hand-edited sibling(s) are out of date too "
                   f"(protected — re-translate with --force --files)")
+        specs = catalog_specs(site)
+        if specs:
+            per = {l: [catalog_state(site, c, l) for c in specs] for l in site.languages}
+            print(f"  catalogs: {len(specs)} source file(s), "
+                  f"{per and sum(st['total'] for st in next(iter(per.values())))} string(s) each language")
+            for lang, sts in per.items():
+                pend = sum(len(st["pending"]) for st in sts)
+                locked = sum(len(st["locked_stale"]) for st in sts)
+                errs = [st["error"] for st in sts if st["error"]]
+                print(f"  {lang:6} pending {pend}" + (f", locked+stale {locked}" if locked else "")
+                      + (f", ERROR {'; '.join(errs)}" if errs else ""))
+                if pend or errs:
+                    exit_code = 1
+                if args.verbose:
+                    for c, st in zip(specs, sts):
+                        if st["pending"]:
+                            print(f"    {st['state']}({len(st['pending'])}) {lang} {c['source']}")
     return exit_code
 
 
@@ -2361,8 +2781,9 @@ def cmd_plan(args, sites):
     jobs, _ = build_jobs(site, manifest, langs, files, args.force)
     for rel_src, lang, state, _ in jobs:
         print(f"{state:>18} {lang} {rel_src} -> {sibling_path(rel_src, lang)}")
+    n_cat = print_catalog_plan(site, langs, files, args.force)
     scope = (", ".join(files) if files else f"site {site.name}")
-    print(f"{len(jobs)} job(s) ({scope}, " + ", ".join(langs) + ")")
+    print(f"{len(jobs) + n_cat} job(s) ({scope}, " + ", ".join(langs) + ")")
     return 0
 
 
@@ -2546,6 +2967,10 @@ def cmd_report(args, sites):
         for (rel_src, lang), _ in sorted(stale_edited)[:40]:
             lines.append(f"  - EDITED+STALE {lang}: {rel_src} "
                          f"(out of date; protected, re-translate deliberately)")
+        cat_todo = catalog_pending(site, site.languages)
+        if catalog_specs(site):
+            lines.append(f"  - string catalogs: {cat_todo} string(s) pending")
+        total_todo += cat_todo
     if total_todo:
         lines.append(f"- Fix: `transforge run --site <name>` (local model, no cloud). "
                      f"{total_todo} job(s) pending.")

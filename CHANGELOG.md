@@ -5,6 +5,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
 
 ## Unreleased
 
+### Added
+- String catalogs: YAML/JSON files whose selected strings (JSON Pointers with
+  `*`, optional `skip_if`) are translated one by one into `<out>.{lang}.yaml`
+  with a per-string source hash, so an unchanged string is never re-sent and a
+  changed one is re-translated alone. `lock: true` keeps a hand fix. Listed
+  inline (`[[sites.X.catalogs]]`) or in a site-owned TOML file
+  (`catalog_index`). `run`/`plan`/`status`/`report` include them; per-string
+  verification of placeholders, links, URLs, tags and digits.
+- `TRANSFORGE_CONFIG` and `TRANSFORGE_STATE_DIR` override the config file and
+  the state directory (scratch runs and tests).
+
 ### Fixed
 - `verify_structure` now counts fenced Markdown block delimiters (bodies only,
   document level — never per chunk, where a block can straddle a boundary).
