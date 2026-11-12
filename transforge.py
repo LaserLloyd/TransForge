@@ -2237,10 +2237,38 @@ def string_problems(src, out, lang):
     return problems
 
 
+_NUM_SLOT_RE = re.compile(r"\{\d+\}")
+
+
+def mask_placeholders(text):
+    """'{funded} so far' -> ('{0} so far', ['funded']). The translation model renames
+    placeholder words ({funded} -> {Financiado}) or drops them; numbered stand-ins survive far
+    better and carry no meaning to translate. A source that already uses numbered braces is
+    left alone (no way to tell them apart)."""
+    if _NUM_SLOT_RE.search(text):
+        return text, []
+    names = []
+
+    def one(m):
+        name = m.group(0)[1:-1]
+        if name not in names:
+            names.append(name)
+        return "{" + str(names.index(name)) + "}"
+    return PLACEHOLDER_RE.sub(one, text), names
+
+
+def unmask_placeholders(text, names):
+    if not names:
+        return text
+    return _NUM_SLOT_RE.sub(lambda m: ("{" + names[int(m.group(0)[1:-1])] + "}"
+                                       if int(m.group(0)[1:-1]) < len(names) else m.group(0)), text)
+
+
 def translate_string(site, rig, text, lang):
     """-> translated text (verified). Raises RuntimeError after the retries."""
+    masked, names = mask_placeholders(text)
     tr = Translator(site, rig)
-    out = restore_string_targets(text, tr.translate_text(text, lang))
+    out = restore_string_targets(text, unmask_placeholders(tr.translate_text(masked, lang), names))
     problems = string_problems(text, out, lang)
     for i in range(max(0, int(site.retry_on_verify_fail or 0))):
         if not problems:
@@ -2249,7 +2277,8 @@ def translate_string(site, rig, text, lang):
         extra["seed"] = 2000 + i
         variant = site_variant(site, temperature=min(site.temperature, 0.2),
                                extra_params=extra)
-        out = restore_string_targets(text, Translator(variant, rig).translate_text(text, lang))
+        out = restore_string_targets(text, unmask_placeholders(
+            Translator(variant, rig).translate_text(masked, lang), names))
         problems = string_problems(text, out, lang)
     if problems:
         raise RuntimeError("; ".join(problems))

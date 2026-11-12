@@ -12,7 +12,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
   changed one is re-translated alone. `lock: true` keeps a hand fix. Listed
   inline (`[[sites.X.catalogs]]`) or in a site-owned TOML file
   (`catalog_index`). `run`/`plan`/`status`/`report` include them; per-string
-  verification of placeholders, links, URLs, tags and digits.
+  verification of placeholders, links, URLs, tags and digits. Placeholders are
+  sent as numbered stand-ins (`{0}`) and named again afterwards: Hy-MT2
+  translated the names (`{funded}` -> `{Financiado}`) in 47 of 3871 strings on
+  the first real run.
 - `TRANSFORGE_CONFIG` and `TRANSFORGE_STATE_DIR` override the config file and
   the state directory (scratch runs and tests).
 

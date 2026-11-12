@@ -26,6 +26,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -232,7 +233,7 @@ class TestRun(CatalogSite):
 
     def test_a_string_that_drops_a_placeholder_is_left_out_and_fails(self):
         def bad(src):
-            return "テスト " + src.replace("{ranked}", "ランク")
+            return "テスト " + src.replace("{0}", "ランク")   # the model only sees stand-ins
         _, res, _ = self.run_catalogs(bad, files=["c/i18n/funding.en.yaml"])
         self.assertEqual(res["fail"], 1)
         path = os.path.join(self.root, "c/i18n/funding.ja.yaml")
@@ -270,6 +271,35 @@ class TestRun(CatalogSite):
         _, res, _ = self.run_catalogs(files=["c/board.json"])
         self.assertEqual(res["fail"], 0)
         self.assertEqual(len(self.out("c/i18n/board.ja.yaml")["strings"]), 3)
+
+
+class TestPlaceholderMask(CatalogSite):
+    """Hy-MT2 translates placeholder NAMES ({funded} -> {Financiado}). The model only ever sees
+    numbered stand-ins; the real names go back in after it answers."""
+
+    def test_model_never_sees_placeholder_names_and_names_come_back(self):
+        def translating(src):          # translates any word in braces, keeps {0}-style tokens
+            return "テスト " + re.sub(r"\{([A-Za-z_]\w*)\}", lambda m: "{" + m.group(1).upper() + "X}", src)
+        rig, res, _ = self.run_catalogs(fn=translating)
+        self.assertEqual(res["fail"], 0)
+        self.assertFalse([s for s in rig.sent if re.search(r"\{[A-Za-z_]", s)], rig.sent)
+        ent = self.out("c/i18n/funding.ja.yaml")["strings"]["/a.ui/text"]
+        self.assertEqual(ent["text"], "テスト {ranked} ranked of {total} models")
+
+    def test_a_dropped_stand_in_still_fails(self):
+        rig, res, _ = self.run_catalogs(fn=lambda s: "テスト " + re.sub(r"\{\d+\}", "", s))
+        self.assertGreater(res["fail"], 0)
+        self.assertNotIn("/a.ui/text",
+                         (self.out("c/i18n/funding.ja.yaml") or {}).get("strings", {})
+                         if os.path.exists(os.path.join(self.root, "c/i18n/funding.ja.yaml")) else {})
+
+    def test_mask_round_trip(self):
+        masked, names = tf.mask_placeholders("Funding goal {goal}, {funded} so far ({goal}).")
+        self.assertEqual(masked, "Funding goal {0}, {1} so far ({0}).")
+        self.assertEqual(tf.unmask_placeholders("目標 {0}、{1}（{0}）", names), "目標 {goal}、{funded}（{goal}）")
+        self.assertEqual(tf.mask_placeholders("no slots"), ("no slots", []))
+        # a source that already has numeric braces is left alone (no ambiguity)
+        self.assertEqual(tf.mask_placeholders("{0} and {name}"), ("{0} and {name}", []))
 
 
 class TestVerify(unittest.TestCase):

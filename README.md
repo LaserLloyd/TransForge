@@ -569,6 +569,8 @@ strings:
 - `status` / `plan` print `MISSING(n)` / `STALE(n)` / `CURRENT` per catalog and
   language in the usual `STATE lang source -> out` shape, so the nightly queue
   picks catalogs up; `run --files <catalog source>` translates just that one.
+- `{placeholders}` reach the model as numbered stand-ins (`{0}`, `{1}`) and get
+  their names back afterwards, so a model cannot translate a placeholder name.
 - Each string is verified: `{placeholders}`, link targets and URLs, HTML tag
   names and digit runs must survive (Arabic-Indic and full-width digits count),
   no new lines, a sane length, and the target script for ja/zh/ar/ko when the
