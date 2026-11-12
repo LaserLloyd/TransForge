@@ -1651,6 +1651,54 @@ def md_code_deltas(src, out):
     return [("markdown inline code", total, total - lost)]
 
 
+# HTML start-tag SHAPES are structure too. The count checks above cannot see a
+# tag that is still present but mangled -- the 2026-11-12 sweep found Hy-MT2
+# gluing prose onto a tag name (`<td无需...`), dropping `=` or a closing quote
+# in an attribute (`<strong class-step-title">`), escaping quotes (`class=\"x\"`),
+# closing an attribute with a curly quote, turning `&lt;id&gt;` into a raw
+# `<id>`, and leaking its own `<tfspan i="N">` placeholders. All of those change
+# a start tag's (name, attribute-names) pair, so the invariant is: the multiset
+# of those pairs in the output is accounted for by the source's. Attribute VALUES are prose
+# (alt, title) and are deliberately not compared.
+HTML_START_TAG_RE = re.compile(r"<([A-Za-z][^\s>/]*)([^<>]*)>")
+HTML_ATTR_RE = re.compile(r"""\s*([^\s=]+)(?:\s*=\s*("[^"]*"|'[^']*'|[^\s"'>]+))?""")
+
+
+def _without_code(text):
+    text = MD_FENCE_RE.sub("", text)
+    return re.sub(r"`[^`]*`", "", text)
+
+
+def html_tag_shapes(text):
+    """Counter of (tag, sorted attribute names) for every start tag outside
+    Markdown code. A broken quote leaves junk attribute names, so it shows."""
+    shapes = {}
+    for m in HTML_START_TAG_RE.finditer(_without_code(text)):
+        attrs = sorted(a.group(1).lower() for a in HTML_ATTR_RE.finditer(m.group(2))
+                       if a.group(1) not in ("/",))
+        key = (m.group(1).lower(), tuple(attrs))
+        shapes[key] = shapes.get(key, 0) + 1
+    return shapes
+
+
+def html_shape_deltas(src, out):
+    """[(name, tags_in_output, well_formed)] when the output has a start tag
+    the source cannot account for: an unknown tag name, or attribute names that
+    are not a subset of some source tag of that name. Dropping an attribute
+    (older translations lost width/height, th scope) is tolerated; inventing or
+    corrupting one is not. Missing tags are the count checks' job."""
+    want, got = html_tag_shapes(src), html_tag_shapes(out)
+    allowed = {}
+    for (tag, attrs) in want:
+        allowed.setdefault(tag, []).append(set(attrs))
+    bad = sum(n for (tag, attrs), n in got.items()
+              if not any(set(attrs) <= a for a in allowed.get(tag, [])))
+    if not bad:
+        return []
+    total = sum(got.values())
+    return [("html tag/attribute shapes", total - bad, total)]
+
+
 def structure_deltas(src, out):
     """[(name, expected, got)] for every marker whose count changed, HTML and
     Markdown both. Empty list == structurally faithful.
@@ -1664,6 +1712,7 @@ def structure_deltas(src, out):
         if a != b:
             deltas.append((name, a, b))
     deltas += md_code_deltas(src, out)
+    deltas += html_shape_deltas(src, out)
     return deltas
 
 
