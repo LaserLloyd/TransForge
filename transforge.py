@@ -1661,19 +1661,26 @@ def md_code_deltas(src, out):
 # of those pairs in the output is accounted for by the source's. Attribute VALUES are prose
 # (alt, title) and are deliberately not compared.
 HTML_START_TAG_RE = re.compile(r"<([A-Za-z][^\s>/]*)([^<>]*)>")
+HTML_UNTERMINATED_RE = re.compile(r"<[A-Za-z][^<>]*(?=<|\Z)")
 HTML_ATTR_RE = re.compile(r"""\s*([^\s=]+)(?:\s*=\s*("[^"]*"|'[^']*'|[^\s"'>]+))?""")
 
 
 def _without_code(text):
     text = MD_FENCE_RE.sub("", text)
-    return re.sub(r"`[^`]*`", "", text)
+    return MD_INLINE_CODE_RE.sub("", text)
 
 
 def html_tag_shapes(text):
     """Counter of (tag, sorted attribute names) for every start tag outside
     Markdown code. A broken quote leaves junk attribute names, so it shows."""
     shapes = {}
-    for m in HTML_START_TAG_RE.finditer(_without_code(text)):
+    body = _without_code(text)
+    # A `<` + letter that never reaches its `>` before the next `<` (or the
+    # end) is a tag the model ate: `<p<prose>...`. It matches no start tag
+    # above, so it would otherwise be invisible.
+    for _ in HTML_UNTERMINATED_RE.finditer(body):
+        shapes[("<unterminated>", ())] = shapes.get(("<unterminated>", ()), 0) + 1
+    for m in HTML_START_TAG_RE.finditer(body):
         attrs = sorted(a.group(1).lower() for a in HTML_ATTR_RE.finditer(m.group(2))
                        if a.group(1) not in ("/",))
         key = (m.group(1).lower(), tuple(attrs))
@@ -1699,6 +1706,25 @@ def html_shape_deltas(src, out):
     return [("html tag/attribute shapes", total - bad, total)]
 
 
+# Open/close balance per tag: a stray `</ul>`, a `<td></tr>`, a `</pre></p>` or a
+# `<a>` never closed leave every COUNT above intact. What matters is that the
+# output's (opens - closes) per tag equals the source's, so a source chunk that
+# legitimately ends mid-list is not rejected.
+BALANCE_TAGS = ("ul", "ol", "li", "p", "span", "strong", "em", "a", "td", "th",
+                "tr", "table", "figure", "figcaption", "div", "pre", "code")
+
+
+def html_balance_deltas(src, out):
+    s_, o_ = _without_code(src), _without_code(out)
+    deltas = []
+    for t in BALANCE_TAGS:
+        a = len(re.findall(rf"<{t}[\s>]", s_)) - len(re.findall(rf"</{t}>", s_))
+        b = len(re.findall(rf"<{t}[\s>]", o_)) - len(re.findall(rf"</{t}>", o_))
+        if a != b:
+            deltas.append((f"unbalanced <{t}>", a, b))
+    return deltas
+
+
 def structure_deltas(src, out):
     """[(name, expected, got)] for every marker whose count changed, HTML and
     Markdown both. Empty list == structurally faithful.
@@ -1713,6 +1739,7 @@ def structure_deltas(src, out):
             deltas.append((name, a, b))
     deltas += md_code_deltas(src, out)
     deltas += html_shape_deltas(src, out)
+    deltas += html_balance_deltas(src, out)
     return deltas
 
 

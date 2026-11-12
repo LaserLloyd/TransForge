@@ -70,6 +70,16 @@ class HtmlShapes(unittest.TestCase):
         out2 = "```\n<y>\n```\n<p>u</p>\n"
         self.assertEqual(tf.html_shape_deltas(src2, out2), [])
 
+    def test_unbalanced_closers(self):
+        for bad in (SRC.replace("</ul>", "</ul></ul>"),
+                    SRC.replace("<td>y</td></tr>", "<td>y</td><td></tr>"),
+                    SRC.replace("</figure>", "</figure></p>"),
+                    SRC.replace("</li>", "")):
+            self.assertTrue(any(d.startswith("unbalanced") for d in self.deltas(bad)), bad)
+
+    def test_chunk_ending_mid_list_is_fine(self):
+        self.assertEqual(tf.html_balance_deltas("<ul>\n<li>a</li>", "<ul>\n<li>b</li>"), [])
+
     def test_verify_structure_reports_it(self):
         class Site:  # minimal stand-in; only the attrs verify_structure touches
             link_dirs = ()
