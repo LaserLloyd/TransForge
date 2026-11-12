@@ -238,7 +238,7 @@ class TestRun(CatalogSite):
         self.assertEqual(res["fail"], 1)
         path = os.path.join(self.root, "c/i18n/funding.ja.yaml")
         out = self.out("c/i18n/funding.ja.yaml")["strings"] if os.path.exists(path) else {}
-        self.assertNotIn("/a.ui/text", out)
+        self.assertNotIn("text", out.get("/a.ui/text", {}))     # no translation: the site shows English
 
     def test_retry_recovers_a_bad_first_answer(self):
         calls = {"n": 0}
@@ -273,6 +273,45 @@ class TestRun(CatalogSite):
         self.assertEqual(len(self.out("c/i18n/board.ja.yaml")["strings"]), 3)
 
 
+class TestFailedRemembered(CatalogSite):
+    """A string that fails verification stays English and is not re-sent every night; a changed
+    English or a --force run tries it again."""
+
+    def drop(self, src):
+        return "テスト " + src.replace("{0}", "")
+
+    def test_failed_string_is_remembered_and_not_resent(self):
+        _, res, _ = self.run_catalogs(self.drop, files=["c/i18n/funding.en.yaml"])
+        self.assertEqual(res["fail"], 1)
+        ent = self.out("c/i18n/funding.ja.yaml")["strings"]["/a.ui/text"]
+        self.assertNotIn("text", ent)
+        self.assertEqual(ent["src"], tf.string_sha("{ranked} ranked of {total} models"))
+        self.assertIn("placeholders", ent["failed"])
+        st = tf.catalog_state(self.site, self.specs()["c/i18n/funding.en.yaml"], "ja")
+        self.assertEqual((st["state"], st["pending"], st["failed"]), ("CURRENT", [], ["/a.ui/text"]))
+        rig, _, _ = self.run_catalogs(files=["c/i18n/funding.en.yaml"])
+        self.assertEqual(rig.sent, [])
+
+    def test_force_or_a_changed_english_retries_it(self):
+        self.run_catalogs(self.drop, files=["c/i18n/funding.en.yaml"])
+        rig, res, _ = self.run_catalogs(files=["c/i18n/funding.en.yaml"], force=True)
+        self.assertEqual(res["ok"], 1)
+        self.assertIn("text", self.out("c/i18n/funding.ja.yaml")["strings"]["/a.ui/text"])
+        self.run_catalogs(self.drop, files=["c/i18n/funding.en.yaml"], force=True)
+        write(os.path.join(self.root, "c/i18n/funding.en.yaml"), FUNDING.replace("models", "models total"))
+        rig, res, _ = self.run_catalogs(files=["c/i18n/funding.en.yaml"])
+        self.assertEqual(len(rig.sent), 1)
+        self.assertEqual(res["ok"], 1)
+
+    def test_a_rig_error_is_not_remembered_as_a_failure(self):
+        def boom(src):
+            raise RuntimeError("connection reset")
+        self.run_catalogs(boom, files=["c/i18n/funding.en.yaml"])
+        path = os.path.join(self.root, "c/i18n/funding.ja.yaml")
+        strings = self.out("c/i18n/funding.ja.yaml")["strings"] if os.path.exists(path) else {}
+        self.assertNotIn("/a.ui/text", strings)
+
+
 class TestPlaceholderMask(CatalogSite):
     """Hy-MT2 translates placeholder NAMES ({funded} -> {Financiado}). The model only ever sees
     numbered stand-ins; the real names go back in after it answers."""
@@ -289,9 +328,7 @@ class TestPlaceholderMask(CatalogSite):
     def test_a_dropped_stand_in_still_fails(self):
         rig, res, _ = self.run_catalogs(fn=lambda s: "テスト " + re.sub(r"\{\d+\}", "", s))
         self.assertGreater(res["fail"], 0)
-        self.assertNotIn("/a.ui/text",
-                         (self.out("c/i18n/funding.ja.yaml") or {}).get("strings", {})
-                         if os.path.exists(os.path.join(self.root, "c/i18n/funding.ja.yaml")) else {})
+        self.assertNotIn("text", self.out("c/i18n/funding.ja.yaml")["strings"]["/a.ui/text"])
 
     def test_mask_round_trip(self):
         masked, names = tf.mask_placeholders("Funding goal {goal}, {funded} so far ({goal}).")

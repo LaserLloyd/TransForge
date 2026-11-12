@@ -15,7 +15,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
   verification of placeholders, links, URLs, tags and digits. Placeholders are
   sent as numbered stand-ins (`{0}`) and named again afterwards: Hy-MT2
   translated the names (`{funded}` -> `{Financiado}`) in 47 of 3871 strings on
-  the first real run.
+  the first real run. A string that still fails verification is recorded
+  (`failed:`, no text) and not re-sent every night; a changed English or
+  `--force --files` retries it.
 - `TRANSFORGE_CONFIG` and `TRANSFORGE_STATE_DIR` override the config file and
   the state directory (scratch runs and tests).
 

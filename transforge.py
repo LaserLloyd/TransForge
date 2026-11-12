@@ -2107,7 +2107,8 @@ def read_catalog_out(path):
     if not isinstance(strings, dict):
         return {}
     return {k: v for k, v in strings.items()
-            if isinstance(k, str) and isinstance(v, dict) and isinstance(v.get("text"), str)}
+            if isinstance(k, str) and isinstance(v, dict)
+            and (isinstance(v.get("text"), str) or (v.get("failed") and isinstance(v.get("src"), str)))}
 
 
 def write_catalog_out(site, spec, lang, order, entries):
@@ -2131,15 +2132,23 @@ def catalog_state(site, spec, lang, force=False):
         doc = _load_data(src_abs)
     except (OSError, ValueError, yaml.YAMLError) as e:
         return {"state": "ERROR", "error": f"{spec['source']}: {type(e).__name__}",
-                "total": 0, "pending": [], "keep": {}, "locked_stale": [],
+                "total": 0, "pending": [], "keep": {}, "locked_stale": [], "failed": [],
                 "order": [], "dirty": False}
     strings = select_strings(doc, spec["select"], spec["skip_if"])
     out_abs = os.path.join(site.root, catalog_out_rel(spec, lang))
     have = read_catalog_out(out_abs)
-    pending, keep, locked_stale = [], {}, []
+    pending, keep, locked_stale, failed = [], {}, [], []
     for ptr, text in strings:
         e = have.get(ptr)
-        if e and e.get("lock"):
+        if e and e.get("failed") and not isinstance(e.get("text"), str):
+            # this exact English failed verification before: it stays English until the
+            # English changes or a --force run retries it (never re-sent every night)
+            if e.get("src") == string_sha(text) and not force:
+                keep[ptr] = e
+                failed.append(ptr)
+            else:
+                pending.append((ptr, text))
+        elif e and e.get("lock"):
             keep[ptr] = e
             if e.get("src") != string_sha(text):
                 locked_stale.append(ptr)
@@ -2152,7 +2161,8 @@ def catalog_state(site, spec, lang, force=False):
     state = ("MISSING" if not os.path.isfile(out_abs) and pending
              else "STALE" if pending else "CURRENT")
     return {"state": state, "total": len(strings), "pending": pending, "keep": keep,
-            "locked_stale": locked_stale, "order": order, "dirty": dirty, "error": None}
+            "locked_stale": locked_stale, "failed": failed, "order": order, "dirty": dirty,
+            "error": None}
 
 
 def _catalog_selected(spec, files):
@@ -2264,6 +2274,10 @@ def unmask_placeholders(text, names):
                                        if int(m.group(0)[1:-1]) < len(names) else m.group(0)), text)
 
 
+class StringVerifyFailed(RuntimeError):
+    """A catalog string whose every translation attempt failed verification."""
+
+
 def translate_string(site, rig, text, lang):
     """-> translated text (verified). Raises RuntimeError after the retries."""
     masked, names = mask_placeholders(text)
@@ -2281,7 +2295,7 @@ def translate_string(site, rig, text, lang):
             Translator(variant, rig).translate_text(masked, lang), names))
         problems = string_problems(text, out, lang)
     if problems:
-        raise RuntimeError("; ".join(problems))
+        raise StringVerifyFailed("; ".join(problems))
     return out
 
 
@@ -2336,6 +2350,13 @@ def run_catalogs(site, rig, langs, files=None, force=False, workers=1,
             with lock:
                 stop["v"] = True
                 res["quota"] = res.get("quota", 0) + 1
+            return
+        except StringVerifyFailed as e:
+            with lock:     # remembered: English stays, not re-sent until the English changes
+                res["fail"] += 1
+                book["entries"][ptr] = {"src": string_sha(text), "failed": str(e)[:200]}
+                write_catalog_out(site, spec, lang, book["order"], book["entries"])
+            print(f"FAIL [   CATALOG] {lang} {spec['source']} {ptr}: {e} (English kept)", file=sys.stderr)
             return
         except Exception as e:
             with lock:
@@ -2790,8 +2811,10 @@ def cmd_status(args, sites):
             for lang, sts in per.items():
                 pend = sum(len(st["pending"]) for st in sts)
                 locked = sum(len(st["locked_stale"]) for st in sts)
+                kept = sum(len(st["failed"]) for st in sts)
                 errs = [st["error"] for st in sts if st["error"]]
                 print(f"  {lang:6} pending {pend}" + (f", locked+stale {locked}" if locked else "")
+                      + (f", English kept {kept} (failed verification; --force --files retries)" if kept else "")
                       + (f", ERROR {'; '.join(errs)}" if errs else ""))
                 if pend or errs:
                     exit_code = 1

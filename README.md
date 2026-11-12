@@ -575,8 +575,10 @@ strings:
   names and digit runs must survive (Arabic-Indic and full-width digits count),
   no new lines, a sane length, and the target script for ja/zh/ar/ko when the
   English has at least three words. A failing string is retried at a lower
-  temperature; one that still fails is left out (the site shows English for
-  it) and the run exits 1.
+  temperature; one that still fails gets an entry with `failed: <reason>` and
+  no `text` (the site shows English for it), the run exits 1, and that string
+  is not sent again until its English changes or `run --force --files <source>`
+  retries it (`status` counts it as "English kept").
 - A catalog entry that is malformed or points outside the site root is skipped
   with a warning; it never stops the page run.
 
