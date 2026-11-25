@@ -378,7 +378,7 @@ Site keys (only meaningful per-site):
 | `content_dirs` | Directories scanned for sources, relative to `root`. Not recursive |
 | `pages_dir` | Where standalone pages live; used when resolving bare `/dir/` links |
 | `languages` | Target language codes; each source gets one sibling per code |
-| `lang_names` | Code → language name used in the prompt (`ja = "Japanese"`) |
+| `lang_names` | Code → language name used in the prompt (`ja = "Japanese"`). Optional for the built-in table (ja zh es pt ar fr de it ko ru nl uk id vi tr); a listed language in neither is a config error |
 | `link_dirs` | URL path segments treated as internal links (`projects`, `about`, …) |
 | `site_description` | One-paragraph context and tone note injected into prompts |
 | `no_translate` | Brand/technical terms kept verbatim |

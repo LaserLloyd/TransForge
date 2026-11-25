@@ -6,6 +6,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
 ## Unreleased
 
 ### Added
+- One built-in language-name table (adds ko, ru, id, vi, tr, uk); `lang_names`
+  in the config only overrides it, and a listed language with no name is a
+  config error. Script check for ru/uk (Cyrillic) and a cheap echo guard for the
+  Latin-script id, vi and tr (Vietnamese diacritics; Indonesian/Turkish function
+  words, applied only when the source is long enough), at both verify call sites.
 - String catalogs: YAML/JSON files whose selected strings (JSON Pointers with
   `*`, optional `skip_if`) are translated one by one into `<out>.{lang}.yaml`
   with a per-string source hash, so an unchanged string is never re-sent and a

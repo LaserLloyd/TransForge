@@ -273,8 +273,32 @@ DEFAULTS = {
 CJK_RE = re.compile(r"[぀-ヿ一-鿿]")
 AR_RE = re.compile(r"[؀-ۿ]")
 KO_RE = re.compile(r"[가-힯]")
+CYR_RE = re.compile(r"[Ѐ-ӿ]")
 SCRIPT_CHECKS = {"ja": CJK_RE, "zh": CJK_RE, "zh-CN": CJK_RE, "zh-TW": CJK_RE,
-                 "ar": AR_RE, "ko": KO_RE}
+                 "ar": AR_RE, "ko": KO_RE, "ru": CYR_RE, "uk": CYR_RE}
+
+# Latin-script targets have no script to test, so a cheap echo guard looks for
+# positive evidence of the language instead: Vietnamese diacritics, or common
+# Indonesian / Turkish function words (plus Turkish-only letters). English
+# contains none of these, so an English echo fails the guard. Short strings may
+# legitimately lack the evidence ("Total" -> "Toplam"), hence the per-language
+# minimum of source words before the guard applies.
+VI_RE = re.compile(r"[ăâđêôơưĂÂĐÊÔƠƯạ-ỹẠ-Ỹ]")
+ID_RE = re.compile(r"\b(?:yang|dan|untuk|dengan|adalah|dari|tidak|pada|akan|juga|atau|dalam)\b",
+                   re.IGNORECASE)
+# (the letters stay case-sensitive: under IGNORECASE Python lets "İ" match "i")
+TR_RE = re.compile(r"[ğışİĞŞ]|(?i:\b(?:ve|bir|için|ile|olarak|gibi|daha|çok|değil|veya)\b)")
+ECHO_GUARDS = {"vi": (VI_RE, 3), "id": (ID_RE, 8), "tr": (TR_RE, 8)}
+
+
+def echo_guard_failed(lang, src_words, out):
+    """True when a Latin-script target language shows no sign of the language
+    in `out` although the source was long enough that a real translation must."""
+    guard = ECHO_GUARDS.get(lang)
+    if not guard:
+        return False
+    rx, min_words = guard
+    return src_words >= min_words and not rx.search(out)
 
 
 def now_iso():
@@ -301,6 +325,16 @@ def write_atomic(path, text, mode=0o644):
 
 
 # ------------------------------------------------------------------ config
+# The single table of language names used in prompts. A config's
+# [sites.X.lang_names] overrides an entry; a listed language that is in neither
+# is a config error (SiteConfig).
+LANG_NAMES = {"ja": "Japanese", "zh": "Simplified Chinese", "es": "Spanish",
+              "pt": "Portuguese", "ar": "Arabic", "fr": "French", "de": "German",
+              "it": "Italian", "ko": "Korean", "ru": "Russian", "nl": "Dutch",
+              "uk": "Ukrainian", "id": "Indonesian", "vi": "Vietnamese",
+              "tr": "Turkish"}
+
+
 class SiteConfig:
     def __init__(self, name, defaults, site):
         self.name = name
@@ -311,7 +345,14 @@ class SiteConfig:
         self.root = os.path.normpath(os.path.expanduser(merged.get("root", ".")))
         self.content_dirs = merged.get("content_dirs", [])
         self.languages = merged.get("languages", [])
-        self.lang_names = merged.get("lang_names", {})
+        nameless = [x for x in self.languages if x not in LANG_NAMES
+                    and x not in (merged.get("lang_names") or {})]
+        if nameless:
+            die(f"site {name}: no language name for {', '.join(nameless)}; add "
+                f"[sites.{name}.lang_names] entries (or extend LANG_NAMES)")
+        # one table of names; the config's [lang_names] only overrides it
+        self.lang_names = dict(LANG_NAMES)
+        self.lang_names.update(merged.get("lang_names") or {})
         self.link_dirs = merged.get("link_dirs", [])
         self.pages_dir = merged.get("pages_dir", "content/pages")
         self.site_description = merged.get("site_description", "")
@@ -349,7 +390,7 @@ class SiteConfig:
         return self.backend == "openai"
 
     def lang_name(self, lang):
-        return self.lang_names.get(lang, lang)
+        return self.lang_names.get(lang) or LANG_NAMES.get(lang, lang)
 
     def cfg_hash(self):
         """Hash of everything that changes translation OUTPUT (model + prompt
@@ -1787,6 +1828,8 @@ def verify_structure(src, out, lang, site):
     script_re = SCRIPT_CHECKS.get(lang)
     if script_re and not script_re.search(out):
         problems.append(f"output contains no {lang} script characters (echoed EN?)")
+    elif echo_guard_failed(lang, len(re.findall(r"[A-Za-z]{3,}", src)), out):
+        problems.append(f"output shows no sign of {lang} (echoed EN?)")
     # size-ratio floor (from the proven wave-script gate)
     if len(out) < max(200, int(len(src) * 0.35)):
         problems.append(f"output suspiciously small ({len(out)} vs source {len(src)} chars)")
@@ -2244,6 +2287,8 @@ def string_problems(src, out, lang):
     script_re = SCRIPT_CHECKS.get(lang)
     if script_re and len(words) >= 3 and not script_re.search(out):
         problems.append(f"no {lang} script characters (echoed?)")
+    elif echo_guard_failed(lang, len(words), out):
+        problems.append(f"no sign of {lang} (echoed?)")
     return problems
 
 
@@ -3103,11 +3148,6 @@ no_translate = []
 translate_fields = ["title", "excerpt"]
 """
 
-_LANG_NAMES = {"ja": "Japanese", "de": "German", "fr": "French", "es": "Spanish",
-               "it": "Italian", "pt": "Portuguese", "ko": "Korean", "zh": "Chinese",
-               "ar": "Arabic", "ru": "Russian", "nl": "Dutch"}
-
-
 def _toml_str(value):
     return json.dumps(str(value))[1:-1]     # JSON string escapes are valid TOML basic-string escapes
 
@@ -3126,7 +3166,7 @@ def cmd_init(args):
         endpoint=_toml_str(args.endpoint), model=_toml_str(args.model),
         name=name, root=_toml_str(args.root),
         languages=", ".join(f'"{_toml_str(x)}"' for x in langs),
-        lang_names=", ".join(f'{_toml_str(x)} = "{_LANG_NAMES.get(x, x)}"' for x in langs))
+        lang_names=", ".join(f'{_toml_str(x)} = "{LANG_NAMES.get(x, x)}"' for x in langs))
     tomllib.loads(text)                     # never write a file we could not read back
     os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
     write_atomic(CONFIG_PATH, text, 0o600)
