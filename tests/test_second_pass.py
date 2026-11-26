@@ -175,6 +175,33 @@ class TestSiblingSavedDuringTheRun(_Run):
         self.assertEqual(tf.read_text(path), before)
 
 
+class TestTimeBudget(_Run):
+    def test_no_new_page_starts_after_the_budget_and_the_run_reads_as_deferred(self):
+        rel2 = "content/projects/bar.md"
+        write(self.src_abs, page("intro", "alpha", "beta"))
+        write(os.path.join(self.root, rel2), page("bar intro", "bar alpha", "bar beta"))
+        clock = {"t": 1000.0}
+
+        class SlowRig(FakeRig):
+            def chat(self, messages, max_tokens, temperature):
+                clock["t"] += 40.0                 # every model call "takes" 40 s
+                return super().chat(messages, max_tokens, temperature)
+        self.rig_class(SlowRig)
+        real = tf.time.time
+        tf.time.time = lambda: clock["t"]
+        self.addCleanup(lambda: setattr(tf.time, "time", real))
+        rc, out = self.cmd(tf.cmd_run, stop_after=60)
+        self.assertEqual(rc, 6, out)
+        self.assertIn("time budget reached", out)
+        self.assertIn("1 ok", out)
+        done = [os.path.isfile(os.path.join(self.root, tf.sibling_path(r, "ja")))
+                for r in (self.rel, rel2)]
+        self.assertEqual(sorted(done), [False, True])
+        clock["t"] += 5000
+        rc, out = self.cmd(tf.cmd_run, stop_after=600)   # the next slot finishes it
+        self.assertEqual(rc, 0, out)
+
+
 class TestOneWriterPerSite(_Run):
     def test_second_holder_stands_down_with_the_deferred_code(self):
         with tf.site_lock("t"):

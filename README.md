@@ -676,6 +676,10 @@ no chunk or page left in English (for Latin-script languages too).
 One writing command per site at a time (`run`, `repair`, `baseline`, `accept`,
 `review`): a second one stands down with exit 6.
 
+`run --stop-after SECONDS` (also `repair`) is for timer slots: no new page is
+started after that many seconds, pages in flight finish, the GPU lease is
+released and the run exits 6; the next slot carries on where it stopped.
+
 Internal links are rewritten deterministically **after** the model runs, never
 by it: `/projects/foo/` becomes `/ja/projects/foo/` only when
 `content/projects/foo.ja.md` (or `<pages_dir>/foo.ja.md`) exists on disk.

@@ -2667,6 +2667,7 @@ def number_repair_plan(site, source_text, sibling_text, lang):
         blocks.pop(sha, None)
         sections.pop(sha, None)
     changed = sum(1 for t in en if section_sha(t) not in sections for _ in text_blocks(t))
+    lost_all = list(dict.fromkeys(lost_all))
     return {"sections": sections, "blocks": blocks, "fields": fields,
             "prev": prev, "prev_fields": prev_fields, "total": len(en),
             "blocks_changed": changed,
@@ -4053,12 +4054,18 @@ def _cmd_run(args, sites, box):
     rig = None
     t_start = time.time()
     lease_state = {"checked": time.time(), "stop": False}
+    stop_after = float(getattr(args, "stop_after", None) or 0)
 
     def lease_gate():
         """Throttled bench-lease re-check between jobs: once a CrucibleForge
-        lease appears mid-run, stop starting new jobs."""
+        lease appears mid-run, stop starting new jobs. Also the time budget
+        (--stop-after): no new page is started after it; pages in flight
+        finish, the lease is released and the run exits 6 (deferred)."""
         with lock:
             if lease_state["stop"]:
+                return True
+            if stop_after and time.time() - t_start >= stop_after:
+                lease_state["stop"] = lease_state["budget"] = True
                 return True
             if time.time() - lease_state["checked"] < 60:
                 return False
@@ -4093,8 +4100,12 @@ def _cmd_run(args, sites, box):
         if not local and lease_gate():
             with lock:
                 results["leased"] += 1
-            print(f"SKIP [{state:>18}] {lang} {rel_src}: rig leased by "
-                  f"'{lease_state.get('holder', '?')}' — backing off", file=sys.stderr)
+            if lease_state.get("budget"):
+                print(f"SKIP [{state:>18}] {lang} {rel_src}: time budget reached "
+                      "(--stop-after); left for the next run", file=sys.stderr)
+            else:
+                print(f"SKIP [{state:>18}] {lang} {rel_src}: rig leased by "
+                      f"'{lease_state.get('holder', '?')}' — backing off", file=sys.stderr)
             return
         if state in FORCE_HANDEDIT_STATES:
             # Never a silent replacement: the operator named this page with
@@ -4298,8 +4309,9 @@ def _cmd_run(args, sites, box):
              if results["attention"] else "")
           + (f"{results['changed']} left alone (changed during the run), "
              if results["changed"] else "")
-          + f"{results['leased']} deferred (rig leased) in {dur:.0f}s "
-          f"({workers} workers)")
+          + f"{results['leased']} deferred ("
+          + ("time budget" if lease_state.get("budget") else "rig leased")
+          + f") in {dur:.0f}s ({workers} workers)")
     if lease_state.get("auth"):
         # the lease list became unreadable mid-run (key revoked/rotated): a
         # credentials problem (2), not a lease to wait out (6), or a scheduler
@@ -5170,6 +5182,9 @@ def main():
     p.add_argument("--workers", type=int)
     p.add_argument("--no-warmup", action="store_true")
     p.add_argument("--limit", type=int)
+    p.add_argument("--stop-after", type=float, metavar="SECONDS",
+                   help="start no new page after this many seconds; pages in "
+                            "flight finish and the run exits 6 (for timer slots)")
     p = sub.add_parser(
         "repair", help="re-translate only the parts of translated pages that lost a number",
         description=cmd_repair.__doc__)
@@ -5182,6 +5197,9 @@ def main():
     p.add_argument("--workers", type=int)
     p.add_argument("--no-warmup", action="store_true")
     p.add_argument("--limit", type=int)
+    p.add_argument("--stop-after", type=float, metavar="SECONDS",
+                   help="start no new page after this many seconds; pages in "
+                            "flight finish and the run exits 6 (for timer slots)")
     p = sub.add_parser("single")
     p.add_argument("file"); p.add_argument("--lang", required=True)
     p.add_argument("--out"); p.add_argument("--site")
