@@ -386,6 +386,7 @@ Site keys (only meaningful per-site):
 | `translate_fields` | Frontmatter keys to translate; all others are copied through |
 | `list_fields` | Subset of `translate_fields` that are arrays; item count must be preserved |
 | `style` | Per-language convention notes (`ja = "Use polite です/ます調 form."`) |
+| `follow_english` | `false` (default) keeps hand-edited siblings and hand-locked catalog strings as they are when their English changes; `true` makes them follow the English part by part (see "English leads"). Not part of `cfg_hash` |
 
 ## Manifest and staleness model
 
@@ -428,6 +429,59 @@ document rejection) rather than silent damage.
 `accept` records existing siblings as current without translating them — the way
 to adopt a tree that was translated by something else, or to bless a hand edit.
 
+### English leads: only what changed is re-translated
+
+Each manifest entry also records which English text every part of the sibling
+was made from: the hash of each `<h2>` section (`src_sections`), of each block
+inside it (`src_blocks`: blank-line separated, never splitting an open `<pre>`,
+fence, table, list, figure, `<svg>` or `<div>`) and of each translated
+frontmatter field (`src_fields`). When the English changes:
+
+- a section, block or field whose English text is unchanged keeps the
+  sibling's text, byte for byte (a kept part must still carry the English
+  part's markup, or it is re-translated);
+- only the changed parts go to the model; a changed section with no kept
+  block is translated whole, as before;
+- a change that needs no model call at all (a date, a non-translated field)
+  is written before the rig is even contacted, so a leased rig cannot delay it.
+
+`STALE` pages do this by default (they carry no hand edit). An `EDITED+STALE`
+page — a hand edit the English moved past — does it only with
+`follow_english = true` in the site config, or `run --follow-english`: then the
+hand-corrected parts whose English did not change are kept and only the changed
+parts are re-translated (job state `FOLLOW(EDITED+STALE)`). A pair without a
+usable baseline stays protected and is printed as `HELD`. `--force` still means
+"from scratch" and never reuses anything. Under the same switch a hand-locked
+catalog string whose English changed is re-translated; the hand text is kept
+in its entry as `hand_prev`.
+
+`transforge baseline` records baselines without translating anything (manifest
+only): from the current English for every entry it still matches; with
+`--from DIR...` from the OLD English, found by hash in a backup tree, for
+entries whose English moved on; with `--untracked-from DIR` it gives each
+UNTRACKED (hand-made) sibling a record tied to the English at `DIR/<same path>`,
+marked `hand` so it stays protected (EDITED, then EDITED+STALE once the English
+changes). The site root itself is accepted as `DIR` for siblings written after
+their English last changed.
+
+### Numbers
+
+Every digit group of two or more digits in the prose (frontmatter fields
+included; code, URLs and attributes excluded) must reach the translation.
+Local formats are not losses: `1,915` = `1.915` = `1 915`, `21.7` = `21,7`,
+Arabic-Indic digits, an ISO date whose month became a word, CJK `120B` =
+`1200億`. A chunk that lost a number gets one corrective retry; the page is
+never failed for it. A page that still lacks a number is written, the run
+prints `WARN … numbers missing`, the entry carries `check.numbers` and
+`report` lists it under "numbers to check".
+
+### Failures
+
+A pair that fails verification is counted in `<site>-failures.json`; it is
+queued after every fresh pair on the next run (so one page that fails every
+night no longer spends the budget first) and `report` names it with the run
+count and the reason. A success clears it.
+
 Existing siblings are copied to `~/.local/state/transforge/backups/<site>/<stamp>/`
 before being overwritten.
 
@@ -437,11 +491,13 @@ before being overwritten.
 transforge status [--site X | --all] [-v]     per-language state table (offline: never contacts the rig)
 transforge plan   [--site X] [--langs ..] [--files ..] [--force]
 transforge run    [--site X] [--langs ..] [--files ..] [--force] [--dry-run]
-                  [--workers N] [--no-warmup] [--limit N]
+                  [--workers N] [--no-warmup] [--limit N] [--follow-english]
 transforge single FILE --lang L [--out PATH] [--site X] [--no-warmup]
 transforge text   [TEXT] --to LANG [--from LANG] [--model ID] [--json]
                   [--site X] [--no-warmup]     plain text from TEXT or stdin
 transforge accept [--site X] [--langs ..] [--files ..] [--all]
+transforge baseline [--site X] [--from DIR ..] [--untracked-from DIR] [--dry-run]
+                                              record section baselines (manifest only)
 transforge verify [--site X]                  re-run structural checks on outputs
 transforge warmup [--site X]                  load the model on a sane plan
 transforge models                             rig models, with loaded plans (the command that checks the rig)

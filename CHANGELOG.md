@@ -6,6 +6,32 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
 ## Unreleased
 
 ### Added
+- English leads, part by part. Manifest entries record the English hash of
+  every `<h2>` section, every block inside it and every translated frontmatter
+  field. A STALE page re-translates only the parts whose English changed and
+  keeps the rest byte for byte; a change that needs no model call (a date, a
+  non-translated field) is written without the rig. Measured on the live site
+  2026-11-26: the 85 out-of-date pairs with a baseline need 161 k English
+  characters translated instead of 1.37 M.
+- `follow_english = true` / `run --follow-english` (default off): hand-edited
+  siblings whose English changed (EDITED+STALE) follow it part by part, keeping
+  the hand-corrected parts whose English did not change (`FOLLOW(EDITED+STALE)`;
+  pairs that cannot are printed as `HELD`). Hand-locked catalog strings whose
+  English changed are re-translated; the hand text stays as `hand_prev`.
+- `transforge baseline [--from DIR..] [--untracked-from DIR] [--dry-run]`:
+  records baselines without translating (manifest only) — from the current
+  English, from the old English found by hash in backup trees, and protected
+  `hand` records for UNTRACKED hand-made siblings so they can show as out of date.
+- Number check: digit groups lost between English and translation (local
+  formats normalised) trigger one chunk retry, a `WARN`, `check.numbers` in the
+  manifest and a "numbers to check" list in `report`. Never fails a page.
+- Failure memory (`<site>-failures.json`): a pair that failed is queued after
+  fresh pairs and named in `report` with its run count and reason.
+- `status` prints, per language, how many siblings match the current English
+  (current + drift + hand-edited), how many are behind, and how many are
+  unknown (untracked). `report` counts untracked pairs, pairs behind an English
+  change older than 7 days, and no longer says "All translations current" while
+  untracked pairs exist.
 - `devices = [N]` (defaults or per site): pin every model load to named GPU
   cards (`/load` with `devices`, slots stepping down to fit), so
   translation can share a rig with benchmarks. A lease on other cards no longer
