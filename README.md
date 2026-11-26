@@ -438,12 +438,18 @@ fence, table, list, figure, `<svg>` or `<div>`) and of each translated
 frontmatter field (`src_fields`). When the English changes:
 
 - a section, block or field whose English text is unchanged keeps the
-  sibling's text, byte for byte (a kept part must still carry the English
-  part's markup, or it is re-translated);
+  sibling's text exactly as it is, hand corrections and hand-made markup
+  included (only the `/<lang>/` prefix of internal links is decided afresh).
+  Blocks are matched by content, so English that is reordered, inserted or
+  deleted costs a model call only for text that is new;
 - only the changed parts go to the model; a changed section with no kept
   block is translated whole, as before;
 - a change that needs no model call at all (a date, a non-translated field)
-  is written before the rig is even contacted, so a leased rig cannot delay it.
+  is written before the rig is even contacted, so a leased rig cannot delay it;
+- only what the run translated is verified: a kept part is the sibling's own
+  text and is not judged again;
+- a sibling that changes on disk while the run is translating it (a person
+  saving a correction) is left alone; the run says so and exits 6.
 
 `STALE` pages do this by default (they carry no hand edit). An `EDITED+STALE`
 page — a hand edit the English moved past — does it only with
@@ -464,16 +470,58 @@ marked `hand` so it stays protected (EDITED, then EDITED+STALE once the English
 changes). The site root itself is accepted as `DIR` for siblings written after
 their English last changed.
 
+A wrong record is the worst outcome (a stale page that reads as current for
+good), so a hand record is only written when the sibling also looks like a
+translation of that English: same headings, links, images, tables and code
+spans. Numbers of the English that the sibling lacks are listed as `check`
+(fix them with `repair --hand`); records that rest on file dates for an English
+page edited less than three days before the sibling was saved are listed as
+`dated`: read those by eye.
+
+`baseline --adopt-updated` does the same for a sibling the tool already has a
+record for: if a person edited it after its English changed and it carries the
+current English's headings, links, code spans and numbers, it is recorded as
+following the current English (`adopted`). Without the switch the pair is
+EDITED+STALE and `follow_english` re-translates every block whose English
+changed, including blocks the person had already brought up to date. A change
+of wording alone that the person missed cannot be detected: use the switch
+when you know the hand update was complete.
+
 ### Numbers
 
-Every digit group of two or more digits in the prose (frontmatter fields
-included; code, URLs and attributes excluded) must reach the translation.
-Local formats are not losses: `1,915` = `1.915` = `1 915`, `21.7` = `21,7`,
-Arabic-Indic digits, an ISO date whose month became a word, CJK `120B` =
-`1200億`. A chunk that lost a number gets one corrective retry; the page is
-never failed for it. A page that still lacks a number is written, the run
-prints `WARN … numbers missing`, the entry carries `check.numbers` and
-`report` lists it under "numbers to check".
+Every number in the English prose (frontmatter fields included; code, URLs,
+tag attributes and digits glued to a name such as `i18n` or `v0.1.0` excluded;
+a bare single digit excluded) must reach the translation with the same value.
+Values are compared, not digit strings, so a local way of writing a number is
+not a loss: `1,915` = `1.915` = `1 915`; `21.7` = `21,7`; `0.60` = `0,6`;
+Arabic-Indic and full-width digits; `128k` = `128,000` = `12万8千`; `49.8M` =
+`49,8 Mio.` = `4980万`; `120B` = `1200億`; an ISO date whose month became a
+word; `11pm` = `23`. A unit must not be converted: `96 °F` needs 96 in the
+translation, and a page whose English says Fahrenheit must still say so.
+
+What the run does about a translated block that lost a number:
+
+1. one fresh request that names the exact numbers the block must carry;
+2. if some are still missing, the block is translated by its parts
+   (paragraphs, list items, table rows), each with its numbers named;
+3. if a number is still missing, the block's previous text stays when there
+   is one (otherwise the best attempt is written), the run prints
+   `ATTN … numbers still missing`, exits 1, and the manifest entry carries
+   `attention`.
+
+A pair with `attention` is never counted as current (`status` and `report`
+read it as stale and name it). Later runs re-translate only its flagged
+blocks, three times for the same English; after that it is `HELD` for a
+person. It clears by itself when the numbers are there (a later run, `repair`,
+or a hand fix). `accept --files <page> --langs <lang>` is how a person says
+"the page is right, the check is wrong".
+
+`transforge repair` applies the same steps to pages translated earlier: it
+finds every pair that follows the current English but lacks one of its
+numbers, re-translates only the affected blocks or fields with the numbers
+named, replaces a block only when the new text carries them all, and backs the
+old file up. Hand-edited pages are listed and skipped unless `--hand` is
+given. `repair --dry-run` lists the pairs, parts and numbers.
 
 ### Failures
 
@@ -496,8 +544,10 @@ transforge single FILE --lang L [--out PATH] [--site X] [--no-warmup]
 transforge text   [TEXT] --to LANG [--from LANG] [--model ID] [--json]
                   [--site X] [--no-warmup]     plain text from TEXT or stdin
 transforge accept [--site X] [--langs ..] [--files ..] [--all]
-transforge baseline [--site X] [--from DIR ..] [--untracked-from DIR] [--dry-run]
+transforge baseline [--site X] [--from DIR ..] [--untracked-from DIR] [--adopt-updated] [--dry-run]
                                               record section baselines (manifest only)
+transforge repair [--site X] [--langs ..] [--files ..] [--hand] [--dry-run]
+                                              re-translate only the parts that lost a number
 transforge verify [--site X]                  re-run structural checks on outputs
 transforge warmup [--site X]                  load the model on a sane plan
 transforge models                             rig models, with loaded plans (the command that checks the rig)
@@ -579,7 +629,11 @@ instead of reading as "no lease"; an unreachable StudioForge or a 404/5xx on the
 ### Pinning to one GPU (`devices`)
 
 `devices = [2]` keeps TransForge on GPU 2 so the other cards stay free for
-benchmarks. Can be set under `[defaults]` or per site (`devices = []` on a site
+benchmarks. `devices = [2, 3]` lists placement options in order: GPU 2, or
+GPU 3 when 2 is leased or cannot hold the model (never both, never forced);
+cards that must be used together are written as one option,
+`devices = [[0, 1], 2]`. A lease defers the run only when every option is
+taken. Can be set under `[defaults]` or per site (`devices = []` on a site
 turns it off). With it set:
 
 - The load is `POST /api/models/{id}/load` with `devices = [2]` (exactly those
@@ -612,7 +666,15 @@ injected that the source lacks; equal counts of h2/h3
 headings, `<svg>`/`</svg>`, `<pre><code>`/`</code></pre>`, `<code>`, tables,
 figures, `<img>`, `href="`, `src="`, `d="`, `<text>`; internal-link accounting;
 target-script presence (CJK for ja/zh, Arabic for ar, Hangul for ko); and an
-output-size floor of `max(200, 0.35 × source)` characters.
+output-size floor of `max(200, 0.35 × source)` characters. Also: equal counts
+of block-level tags (`<p>`, `<li>`, `<td>` … — a chunk returned with every tag
+stripped fails; inline emphasis is not counted) and of Markdown headings; link
+and image targets unchanged (order is free, a mangled URL in model output is
+put back from the English); the word "NSFW" only where the English has it; and
+no chunk or page left in English (for Latin-script languages too).
+
+One writing command per site at a time (`run`, `repair`, `baseline`, `accept`,
+`review`): a second one stands down with exit 6.
 
 Internal links are rewritten deterministically **after** the model runs, never
 by it: `/projects/foo/` becomes `/ja/projects/foo/` only when
@@ -676,11 +738,11 @@ current English text, else show the English".
 | Code | Meaning |
 |---|---|
 | 0 | Success / nothing to do |
-| 1 | Translation or verification failures (also `status` when work is pending; also any HTTP refusal other than 401/403) |
+| 1 | Translation or verification failures, or a page written with a number of its English still missing (`attention`, not marked current); also `status` when work is pending; also any HTTP refusal other than 401/403 |
 | 2 | Usage or config error; also StudioForge answered 401/403 (missing or wrong API key) on any request, including the lease list |
 | 4 | Rig unreachable |
 | 5 | Configured model not present on the rig |
-| 6 | Rig leased by a benchmark holder — some or all jobs deferred |
+| 6 | Deferred, nothing is wrong: the GPU is leased (every placement option, when `devices` lists several), another transforge command is working on the same site, or a sibling changed on disk during the run. Run again later |
 | 7 | `review`: the configured API-key environment variable is not set |
 | 8 | `backend = "openai"`: the cloud plan's usage window is exhausted (HTTP 402); stopped without retrying |
 

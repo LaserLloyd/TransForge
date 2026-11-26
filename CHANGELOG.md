@@ -5,6 +5,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
 
 ## Unreleased
 
+### Changed
+- A part kept from a sibling (its English did not change) is kept exactly as
+  it is: it is no longer re-translated because its markup differs from the
+  English, and its link targets are no longer rewritten. A page that keeps
+  part of its sibling is verified on what the run translated.
+- Link targets: order is free; a mangled URL is restored on model output only.
+- The "glossary terms used more often" warning is gone (it was noise).
+- Locked catalog strings: `hand_prev` survives further English changes; a
+  string that fails under `follow_english` keeps the hand text and is not
+  re-sent until its English changes again.
+
 ### Added
 - English leads, part by part. Manifest entries record the English hash of
   every `<h2>` section, every block inside it and every translated frontmatter
@@ -22,9 +33,25 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
   records baselines without translating (manifest only) — from the current
   English, from the old English found by hash in backup trees, and protected
   `hand` records for UNTRACKED hand-made siblings so they can show as out of date.
-- Number check: digit groups lost between English and translation (local
-  formats normalised) trigger one chunk retry, a `WARN`, `check.numbers` in the
-  manifest and a "numbers to check" list in `report`. Never fails a page.
+- Number check and repair. Numbers are compared by value (decimals such as
+  5.9, `128k` = `12万8千`, `49.8M` = `49,8 Mio.`, local digit grouping, no unit
+  conversion). A translated block that lost a number gets a fresh request that
+  names the numbers, then is translated by its parts; if a number is still
+  missing the block's previous text stays and the pair carries `attention`: it
+  is never counted as current, is retried three times, then held for a person
+  (run exits 1, `status`/`report` name it).
+- `transforge repair [--hand] [--dry-run]`: the same repair for pages translated
+  earlier, re-translating only the affected blocks or fields.
+- `baseline --adopt-updated`, and a content check before any hand record is
+  written (the sibling must carry the English's headings, links and code
+  spans; missing numbers and date-only evidence are listed).
+- `devices = [2, 3]`: placement options tried in order; cards used together
+  are written as `[[0, 1]]`.
+- Checks: block-level tag counts, Markdown heading count, the word "NSFW" only
+  where the English has it, text left in English for Latin-script languages.
+  The review stage rejects a correction that drops a number.
+- One writing command per site at a time (exit 6 for the second); a sibling
+  that changes during a run is not overwritten.
 - Failure memory (`<site>-failures.json`): a pair that failed is queued after
   fresh pairs and named in `report` with its run count and reason.
 - `status` prints, per language, how many siblings match the current English
