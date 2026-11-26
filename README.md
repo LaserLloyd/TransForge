@@ -526,11 +526,14 @@ instead of reading as "no lease"; an unreachable StudioForge or a 404/5xx on the
 benchmarks. Can be set under `[defaults]` or per site (`devices = []` on a site
 turns it off). With it set:
 
-- The load is `load-recommended` with `allowed_devices = [2]` (the planner may
-  only use those cards; it never widens past them) and `min_slots = 1`, so a
-  24 GB card gets fewer slots instead of a refusal. `concurrency = "auto"` then
-  follows the live slot count; an integer also becomes `max_slots`. One line
-  says what it got, e.g. `pinned to GPU [2]: 2 slot(s), ctx/slot=16384`.
+- The load is `POST /api/models/{id}/load` with `devices = [2]` (exactly those
+  cards, never another), `ctx_size = ctx_per_slot` and `parallel` stepping down
+  from 8 (or from the integer `concurrency`) to 1 until the card accepts it
+  (HTTP 507 = that many slots do not fit), so a 24 GB card gets fewer slots
+  instead of a refusal. `concurrency = "auto"` then follows the live slot
+  count. One line says what it got, e.g.
+  `pinned to GPU [2]: 2 slot(s), ctx/slot=16384`. (`allowed_devices` is not
+  used: it can only narrow a model's saved setting, which may exclude the card.)
   If the model is resident on other cards, TransForge unloads its own model and
   reloads it on the pinned card; it never touches another model.
 - The lease gate looks at which cards a lease covers. A lease (benchmark or

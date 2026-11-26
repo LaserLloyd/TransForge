@@ -632,6 +632,7 @@ def scan_site(site, manifest):
 # gates mistakes it for a benchmark lease.
 TF_LEASE_HOLDER = "transforge-run"
 TF_LEASE_TTL_S = 600
+PINNED_AUTO_MAX_SLOTS = 8   # `concurrency = "auto"` on pinned cards: try this many slots, then fewer
 
 
 def _install_sigterm_exit():
@@ -867,20 +868,34 @@ class Rig:
         self._req("POST", f"/api/models/{urllib.parse.quote(model_id, safe='')}/unload",
                   body={}, need_key=True, timeout=120)
 
-    def load_recommended(self, model_id, ctx_size, priority, devices=None, max_slots=None):
-        body = {"ctx_size": ctx_size, "priority": priority}
-        if devices:
-            # `allowed_devices` bounds the planner to these cards (it narrows,
-            # never widens); `min_slots: 1` lets it descend to fewer slots
-            # instead of refusing, `max_slots` caps an integer `concurrency`.
-            body["allowed_devices"] = [int(d) for d in devices]
-            body["min_slots"] = 1
-            if max_slots:
-                body["max_slots"] = int(max_slots)
+    def load_recommended(self, model_id, ctx_size, priority):
         return self._req(
             "POST",
             f"/api/models/{urllib.parse.quote(model_id, safe='')}/load-recommended",
-            body=body, need_key=True, timeout=600)
+            body={"ctx_size": ctx_size, "priority": priority}, need_key=True, timeout=600)
+
+    def load_on_devices(self, model_id, ctx_size, priority, devices, max_slots):
+        """Load onto EXACTLY `devices` (POST /api/models/{id}/load, `devices` =
+        a one-shot placement) with the most slots that fit, `max_slots` down to
+        1. A 507 means that slot count does not fit: try one fewer. Any other
+        refusal is raised as is. Never places the model on another card
+        (`allowed_devices` is not used: it can only narrow the model's saved
+        setting, which may exclude the pinned card)."""
+        path = f"/api/models/{urllib.parse.quote(model_id, safe='')}/load"
+        last = None
+        for n in range(max(1, int(max_slots)), 0, -1):
+            body = {"ctx_size": int(ctx_size), "parallel": n, "priority": priority,
+                    "devices": [int(d) for d in devices]}
+            try:
+                self._req("POST", path, body=body, need_key=True, timeout=600)
+                return n
+            except urllib.error.HTTPError as e:
+                code, retry, lease, _ = sf_error(e)
+                if e.code == 507 and code not in ("gpu_leased", "allowed_devices_unavailable"):
+                    last = e
+                    continue
+                raise
+        raise last
 
     def wait_ready(self, model_id, timeout_s=900):
         t0 = time.time()
@@ -1084,10 +1099,9 @@ def _warmup_pinned(site, rig, quiet):
         if not quiet:
             print(f"loading {site.model} on GPU {sorted(pins)} only at "
                   f"ctx/slot={site.ctx_per_slot} (priority {site.priority})")
-        cap = None if site.concurrency == "auto" else int(site.concurrency)
-        _load_with_retries(rig, lambda: rig.load_recommended(
-            site.model, site.ctx_per_slot, site.priority,
-            devices=site.devices, max_slots=cap))
+        cap = PINNED_AUTO_MAX_SLOTS if site.concurrency == "auto" else int(site.concurrency)
+        _load_with_retries(rig, lambda: rig.load_on_devices(
+            site.model, site.ctx_per_slot, site.priority, site.devices, cap))
         rig.wait_ready(site.model)
     live = (rig.loaded_row(site.model) or {}).get("plan") or {}
     got = {int(d) for d in (live.get("devices") or [])}

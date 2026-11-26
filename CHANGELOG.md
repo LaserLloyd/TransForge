@@ -7,7 +7,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
 
 ### Added
 - `devices = [N]` (defaults or per site): pin every model load to named GPU
-  cards (`load-recommended` with `allowed_devices`, `min_slots = 1`), so
+  cards (`/load` with `devices`, slots stepping down to fit), so
   translation can share a rig with benchmarks. A lease on other cards no longer
   defers the run; one on a pinned card still does (exit 6). The run leases the
   pinned cards as `transforge-run` and always releases the lease. `status` and

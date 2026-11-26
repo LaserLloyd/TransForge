@@ -74,7 +74,7 @@ class _Case(unittest.TestCase):
         orig_req = rig._req
 
         def req(method, path, *a, **kw):
-            if "/load-recommended" in path:
+            if path.endswith("/load"):
                 state["loaded"] = True
             return orig_req(method, path, *a, **kw)
 
@@ -93,13 +93,15 @@ class TestPinnedLoad(_Case):
         with FakeStudioForge() as sf:
             self.rig_server(sf, [])
             rig, n, out = self.warm(make_site(endpoint=sf.url, devices=[2]))
-            load = bodies(sf, "POST", "/api/models/vendor%2Fm/load-recommended")
+            load = bodies(sf, "POST", "/api/models/vendor%2Fm/load")
             lease = bodies(sf, "POST", "/api/leases")
+            other = bodies(sf, "POST", "/api/models/vendor%2Fm/load-recommended")
         self.assertEqual(len(load), 1)
-        self.assertEqual(load[0]["allowed_devices"], [2])
-        self.assertEqual(load[0]["min_slots"], 1)
+        self.assertEqual(other, [])                      # the planner route is not used
+        self.assertEqual(load[0]["devices"], [2])        # exactly the pinned card
+        self.assertNotIn("allowed_devices", load[0])
         self.assertEqual(load[0]["ctx_size"], 16384)
-        self.assertNotIn("max_slots", load[0])           # concurrency "auto"
+        self.assertEqual(load[0]["parallel"], tf.PINNED_AUTO_MAX_SLOTS)   # "auto"
         self.assertEqual(lease[0]["devices"], [2])
         self.assertFalse(lease[0]["force"])
         self.assertNotIn(tf._holder_family(lease[0]["holder"]), tf.BENCH_LEASE_HOLDERS)
@@ -111,8 +113,8 @@ class TestPinnedLoad(_Case):
         with FakeStudioForge() as sf:
             self.rig_server(sf, [])
             self.warm(make_site(endpoint=sf.url, devices=[2], concurrency=1))
-            load = bodies(sf, "POST", "/api/models/vendor%2Fm/load-recommended")
-        self.assertEqual(load[0]["max_slots"], 1)
+            load = bodies(sf, "POST", "/api/models/vendor%2Fm/load")
+        self.assertEqual(load[0]["parallel"], 1)
 
     def test_unset_devices_keeps_the_old_request(self):
         with FakeStudioForge() as sf:
@@ -140,7 +142,7 @@ class TestPinnedLoad(_Case):
                 tf.warmup(site, rig)
             seen = paths(sf, "POST")
         self.assertIn(("POST", "/api/models/vendor%2Fm/unload"), seen)
-        self.assertIn(("POST", "/api/models/vendor%2Fm/load-recommended"), seen)
+        self.assertIn(("POST", "/api/models/vendor%2Fm/load"), seen)
 
     def test_resident_on_the_pinned_card_is_kept(self):
         with FakeStudioForge() as sf:
@@ -153,7 +155,39 @@ class TestPinnedLoad(_Case):
                 tf.warmup(site, rig)
             seen = paths(sf, "POST")
         self.assertNotIn(("POST", "/api/models/vendor%2Fm/unload"), seen)
-        self.assertNotIn(("POST", "/api/models/vendor%2Fm/load-recommended"), seen)
+        self.assertNotIn(("POST", "/api/models/vendor%2Fm/load"), seen)
+
+    def test_fewer_slots_when_the_card_is_small(self):
+        rig = tf.Rig(make_site(devices=[2]))
+        asked = []
+
+        def req(method, path, body=None, **kw):
+            asked.append(body["parallel"])
+            if body["parallel"] > 2:
+                raise tf.urllib.error.HTTPError(
+                    "http://sf.invalid", 507, "no", {},
+                    io.BytesIO(b'{"error": {"code": "insufficient_vram"}}'))
+            return {}
+
+        with mock.patch.object(rig, "_req", req):
+            got = rig.load_on_devices("vendor/m", 16384, 3, [2], 8)
+        self.assertEqual(got, 2)
+        self.assertEqual(asked, [8, 7, 6, 5, 4, 3, 2])
+
+    def test_nothing_fits_raises_and_never_widens(self):
+        rig = tf.Rig(make_site(devices=[2]))
+        seen = []
+
+        def req(method, path, body=None, **kw):
+            seen.append(body)
+            raise tf.urllib.error.HTTPError("http://sf.invalid", 507, "no", {},
+                                            io.BytesIO(b"{}"))
+
+        with mock.patch.object(rig, "_req", req):
+            with self.assertRaises(tf.urllib.error.HTTPError):
+                rig.load_on_devices("vendor/m", 16384, 3, [2], 3)
+        self.assertEqual([b["parallel"] for b in seen], [3, 2, 1])
+        self.assertTrue(all(b["devices"] == [2] for b in seen))
 
     def test_serving_outside_the_pinned_card_after_load_is_refused(self):
         with FakeStudioForge() as sf:
@@ -235,8 +269,8 @@ class TestLeaseGate(_Case):
             sf.route("POST", "/api/leases", 403, {"error": {"code": "forbidden"}})
             with contextlib.redirect_stderr(io.StringIO()) as err:
                 rig, n, _ = self.warm(make_site(endpoint=sf.url, devices=[2]))
-            load = bodies(sf, "POST", "/api/models/vendor%2Fm/load-recommended")
-        self.assertEqual(load[0]["allowed_devices"], [2])
+            load = bodies(sf, "POST", "/api/models/vendor%2Fm/load")
+        self.assertEqual(load[0]["devices"], [2])
         self.assertIn("without one", err.getvalue())
 
 
