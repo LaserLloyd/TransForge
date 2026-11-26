@@ -3929,12 +3929,61 @@ class site_lock:
         return False
 
 
+def relink_site(site, manifest, langs, files, dry_run):
+    """Point every internal link of every sibling at the page in the sibling's
+    own language when that page exists (and back at the English one when it
+    does not): the same deterministic pass every translated page gets, for
+    siblings that never went through a run (hand-made pages link to the
+    English articles otherwise). No model call. -> files changed."""
+    stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    n = 0
+    for rel_src in discover_sources(site):
+        if files and rel_src not in files:
+            continue
+        for lang in langs:
+            out_abs = os.path.join(site.root, sibling_path(rel_src, lang))
+            if not os.path.isfile(out_abs):
+                continue
+            text = read_text(out_abs)
+            new = rewrite_internal_links(strip_lang_prefix(text, lang, site), lang, site)
+            if new == text:
+                continue
+            n += 1
+            pre = f'href="/{lang}/'
+            print(f"{'would relink' if dry_run else 'RELINK'} {lang} {rel_src}: "
+                  f"{text.count(pre)} -> {new.count(pre)} link(s) to {lang} pages")
+            if dry_run:
+                continue
+            backup_existing(site, out_abs, stamp)
+            write_atomic(out_abs, new)
+            e = manifest.get(rel_src, lang)
+            if e is not None:
+                e2 = {**e, "out_sha": sha256_text(new)}
+                if e.get("hand") or e.get("out_sha") != sha256_text(text):
+                    e2["hand"] = True     # still a person's page: stays protected
+                manifest.set(rel_src, lang, e2)
+    if n and not dry_run:
+        manifest.save()
+    print(f"relink: {n} file(s) {'would change' if dry_run else 'changed'}")
+    return n
+
+
 def cmd_repair(args, sites):
     """Re-translate only the parts (blocks, sections, fields) of already
     translated pages that do not carry a number of their English, with the
     numbers named to the model. A part is replaced only when the new text
     carries them all; otherwise the page keeps its text and is flagged
-    (`attention`). Hand-edited pages only with --hand."""
+    (`attention`). Hand-edited pages only with --hand.
+
+    --links does something else, without the model: it points the internal
+    links of every sibling at the page in its own language (hand-made
+    siblings link to the English articles otherwise)."""
+    if getattr(args, "links", False):
+        site = pick_site(sites, args.site)
+        langs = args.langs or site.languages
+        relink_site(site, Manifest(site.name), langs, resolve_files(site, args.files),
+                    args.dry_run)
+        return 0
     args.repair = True
     args.force = False
     args.follow_english = False
@@ -5193,6 +5242,9 @@ def main():
                    help="also repair pages a person edited or made (the part is "
                         "replaced only if the new text carries every number; the "
                         "old file is backed up)")
+    p.add_argument("--links", action="store_true",
+                   help="no model: only point internal links at the page in the "
+                        "sibling's own language where it exists")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--workers", type=int)
     p.add_argument("--no-warmup", action="store_true")

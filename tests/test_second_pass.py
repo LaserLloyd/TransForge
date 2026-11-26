@@ -711,6 +711,38 @@ class TestRepairCommand(_Run):
         self.assertIn("訳:Scores 15.3", tf.read_text(self.sib_abs))
 
 
+class TestRelinkHandMadePages(_Run):
+    """A hand-made sibling links to the English articles: a visitor reading
+    Japanese is sent to English by every internal link."""
+
+    def setUp(self):
+        super().setUp()
+        self.site = self.make_site(link_dirs=["projects"])
+        en = page("intro", 'see <a href="/projects/bar/">bar</a> and '
+                           '<a href="/projects/nope/">nope</a>', "beta")
+        write(self.src_abs, en)
+        write(os.path.join(self.root, "content/projects/bar.md"), page("b", "b", "b"))
+        write(os.path.join(self.root, "content/projects/bar.ja.md"), fake_ja(page("b", "b", "b")))
+        self.hand = fake_ja(en).replace("訳:", "HAND:")
+        write(self.sib_abs, self.hand)
+        self.cmd(tf.cmd_baseline, from_dirs=None, untracked_from=self.root, dry_run=False,
+                 adopt_updated=False)
+
+    def test_links_point_to_the_language_page_where_it_exists_and_nothing_else_moves(self):
+        rc, out = self.cmd(tf.cmd_repair, links=True, hand=False, dry_run=True)
+        self.assertIn("would relink ja content/projects/foo.md: 0 -> 1", out)
+        self.assertEqual(tf.read_text(self.sib_abs), self.hand)
+        rc, out = self.cmd(tf.cmd_repair, links=True, hand=False)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(tf.read_text(self.sib_abs),
+                         self.hand.replace('href="/projects/bar/"', 'href="/ja/projects/bar/"'))
+        self.assertEqual(self.sent(), [])                       # no model call
+        self.assertEqual(self.state(), "EDITED")                # still a person's page
+        self.assertTrue(any(b == self.hand for b in self.backups()))
+        rc, out = self.cmd(tf.cmd_repair, links=True, hand=False)
+        self.assertIn("relink: 0 file(s)", out)
+
+
 # ------------------------------------------------ structure, links, commands
 class TestWhatATranslatedBlockMustKeep(unittest.TestCase):
     def site(self):

@@ -523,6 +523,11 @@ named, replaces a block only when the new text carries them all, and backs the
 old file up. Hand-edited pages are listed and skipped unless `--hand` is
 given. `repair --dry-run` lists the pairs, parts and numbers.
 
+`transforge repair --links` is a different, model-free pass: it points the
+internal links of every sibling at the page in the sibling's own language
+where that page exists (the pass every translated page gets). Hand-made
+siblings need it once: their links go to the English articles otherwise.
+
 ### Failures
 
 A pair that fails verification is counted in `<site>-failures.json`; it is
