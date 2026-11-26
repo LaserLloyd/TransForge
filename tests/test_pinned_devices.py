@@ -310,6 +310,137 @@ class TestRunReleasesTheLease(g._RunCase):
         self.assertEqual(seen.count(("DELETE", "/api/leases/L1")), 1)
 
 
+class TestPlacementOptions(_Case):
+    """`devices = [2, 3]`: GPU 2, or GPU 3 when 2 is taken or too small. The
+    card the nightly was pinned to is shared with a benchmark lane that holds
+    it for hours; with one option every such night was a lost night."""
+
+    def warm(self, site, leases=(), lease_refused=(), no_fit=()):
+        """warmup() against a scripted rig. `lease_refused` / `no_fit`: the
+        options whose lease request is refused / that cannot hold the model.
+        -> (rig, workers or the SystemExit code, calls, stderr)."""
+        import json as _json
+        import urllib.error
+
+        def refusal(code, payload):
+            return urllib.error.HTTPError("http://rig.invalid", code, "refused", {},
+                                          io.BytesIO(_json.dumps(payload).encode()))
+
+        rig = tf.Rig(site)
+        calls, state = [], {"on": None, "n": 0}
+
+        def req(method, path, body=None, **kw):
+            calls.append((method, path, body))
+            if (method, path) == ("GET", "/api/leases"):
+                return {"leases": list(leases)}
+            if (method, path) == ("GET", "/v1/models"):
+                return {"data": [{"id": "vendor/m"}]}
+            if (method, path) == ("POST", "/api/leases"):
+                if body["devices"] in list(lease_refused):
+                    raise refusal(409, {"error": {"code": "lease_conflict", "studioforge": {
+                        "lease": {"holder": "mb45lane2", "devices": body["devices"]}}}})
+                state["n"] += 1
+                return {"lease_id": "L%d" % state["n"]}
+            if method == "POST" and path.endswith("/load"):
+                if body["devices"] in list(no_fit):
+                    raise refusal(507, {"error": {"code": "insufficient_vram"}})
+                state["on"] = body["devices"]
+            return {}
+
+        def row(mid):
+            if not state["on"]:
+                return None
+            return {"model_id": "vendor/m", "state": "ready",
+                    "plan": {"parallel": 2, "ctx_per_slot": 16384, "devices": state["on"]}}
+
+        err = io.StringIO()
+        with mock.patch.object(rig, "_req", req), \
+                mock.patch.object(rig, "loaded_row", row), \
+                mock.patch.object(rig, "wait_ready", lambda *a, **k: row("vendor/m")), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            try:
+                n = tf.warmup(site, rig)
+            except SystemExit as e:
+                n = e.code
+            except RuntimeError as e:
+                n = "error: " + str(e)
+        return rig, n, calls, err.getvalue()
+
+    def posted(self, calls, path_end):
+        return [b["devices"] for m, p, b in calls if m == "POST" and p.endswith(path_end)]
+
+    def test_first_option_is_used_when_it_is_free(self):
+        rig, n, calls, _ = self.warm(make_site(devices=[2, 3]), leases=[BENCH_5090])
+        self.assertEqual(n, 2)
+        self.assertEqual(self.posted(calls, "/api/leases"), [[2]])
+        self.assertEqual(self.posted(calls, "/load"), [[2]])
+        self.assertEqual(rig.pinned, [2])
+
+    def test_second_option_when_the_first_card_is_leased(self):
+        rig, n, calls, _ = self.warm(make_site(devices=[2, 3]),
+                                     leases=[BENCH_5090, LANE2_3090], lease_refused=[[2]])
+        self.assertEqual(n, 2)
+        self.assertEqual(self.posted(calls, "/load"), [[3]])       # never GPU 2
+        self.assertEqual(rig.pinned, [3])
+
+    def test_every_option_leased_defers_and_forces_nothing(self):
+        rig, n, calls, err = self.warm(make_site(devices=[2, 3]),
+                                       leases=[LANE2_3090, SPEECH])
+        self.assertEqual(n, 6)
+        self.assertIn("mb45lane2", err)
+        self.assertEqual(self.posted(calls, "/api/leases"), [])
+        self.assertEqual(self.posted(calls, "/load"), [])
+
+    def test_lease_refusals_on_every_option_defer(self):
+        rig, n, calls, err = self.warm(make_site(devices=[2, 3]),
+                                       lease_refused=[[2], [3]])
+        self.assertEqual(n, 6)
+        self.assertEqual(self.posted(calls, "/load"), [])
+        self.assertTrue(all(b.get("force") is False for m, p, b in calls
+                            if (m, p) == ("POST", "/api/leases")))
+
+    def test_an_option_that_cannot_hold_the_model_is_passed_over(self):
+        rig, n, calls, err = self.warm(make_site(devices=[2, 3], concurrency=2),
+                                       no_fit=[[2]])
+        self.assertEqual(n, 2)
+        self.assertEqual(self.posted(calls, "/load"), [[2], [2], [3]])   # 2 slots, 1 slot, next card
+        self.assertEqual(rig.pinned, [3])
+        self.assertIn("does not fit on GPU [2]", err)
+        released = [p for m, p, b in calls if m == "DELETE"]
+        self.assertEqual(released, ["/api/leases/L1"])              # GPU 2 handed back
+
+    def test_nothing_fits_anywhere_is_an_error_not_a_wider_placement(self):
+        rig, n, calls, _ = self.warm(make_site(devices=[2, 3], concurrency=1),
+                                     no_fit=[[2], [3]])
+        self.assertTrue(str(n).startswith("error: load failed"), n)
+        self.assertEqual(self.posted(calls, "/load"), [[2], [3]])
+
+    def test_cards_listed_together_are_one_option(self):
+        rig, n, calls, _ = self.warm(make_site(devices=[[3, 2]]))
+        self.assertEqual(self.posted(calls, "/api/leases"), [[2, 3]])
+        self.assertEqual(self.posted(calls, "/load"), [[2, 3]])
+
+    def test_once_settled_only_the_chosen_card_matters(self):
+        rig = tf.Rig(make_site(devices=[2, 3]))
+        rig._active, rig._lease_id = [3], "L1"
+        mine = {"lease_id": "L1", "holder": "transforge-run", "devices": [3]}
+        with mock.patch.object(rig, "touch_lease", lambda: None):
+            with mock.patch.object(rig, "leases", lambda: [mine, LANE2_3090]):
+                self.assertIsNone(rig.blocking_lease())
+            with mock.patch.object(rig, "leases", lambda: [mine, SPEECH]):
+                self.assertEqual(rig.blocking_lease()["holder"], "speechforge")
+
+    def test_config_values(self):
+        site = tf.SiteConfig("t", {"devices": [3, 2, 2]}, {"model": "m"})
+        self.assertEqual(site.device_options, [[3], [2]])            # order kept
+        self.assertEqual(make_site(devices=[[0, 1], 2]).device_options, [[0, 1], [2]])
+        self.assertEqual(make_site(devices=[2]).device_options, [[2]])
+        for bad in ([[]], [[2, "3"]], [2, [True]], [[2], -1]):
+            with self.subTest(bad=bad), self.assertRaises(SystemExit), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                make_site(devices=bad)
+
+
 class TestConfig(unittest.TestCase):
     def test_default_is_unset(self):
         self.assertIsNone(make_site().devices)
