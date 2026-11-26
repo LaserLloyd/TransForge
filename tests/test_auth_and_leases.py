@@ -12,6 +12,7 @@ import io
 import os
 import socket
 import sys
+import tempfile
 import unittest
 import urllib.error
 from unittest import mock
@@ -28,6 +29,21 @@ _spec = importlib.util.spec_from_file_location(
 tf = importlib.util.module_from_spec(_spec)
 sys.modules["transforge_auth_mod"] = tf
 _spec.loader.exec_module(tf)
+
+_STATE_TMP = tempfile.TemporaryDirectory()
+
+
+def setUpModule():
+    # main() appends to STATE_DIR/transforge.log: never the real one (the
+    # warmup exits these tests provoke read as rig failures in that log)
+    global _REAL_STATE_DIR
+    _REAL_STATE_DIR = tf.STATE_DIR
+    tf.STATE_DIR = _STATE_TMP.name
+
+
+def tearDownModule():
+    tf.STATE_DIR = _REAL_STATE_DIR
+    _STATE_TMP.cleanup()
 
 KEY = "sk-test-0123456789abcdef"
 KEY_ENVS = ("TRANSFORGE_LLM_API_KEY", "STUDIOFORGE_API_KEY",
