@@ -5,6 +5,21 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
 
 ## Unreleased
 
+### Fixed (after the first live run of "English leads")
+- A copy's frontmatter text in fields outside `translate_fields` is kept by
+  every run (it was replaced by the English page's); an English change to such
+  text flags the pair for a person.
+- Markdown link addresses are restored, counted and prefixed like `href` ones;
+  a copy with an address its English does not have fails (`run`, `verify`).
+- `<style>`/`<script>` blocks, fenced code and inline SVG are never sent to the
+  model; SVG labels are translated one by one; a differing style/script block
+  fails verification.
+- Oversized sections are packed by whole blocks (a `<figure><pre>` was cut in
+  two). A name the English writes in another spelling is not an injected term.
+- Numbers are counted per block (decimals and values of 100 and more); number
+  repair works per list item / table row.
+- `config` prints `devices` as written.
+
 ### Changed
 - A part kept from a sibling (its English did not change) is kept exactly as
   it is: it is no longer re-translated because its markup differs from the

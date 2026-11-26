@@ -451,6 +451,17 @@ frontmatter field (`src_fields`). When the English changes:
 - a sibling that changes on disk while the run is translating it (a person
   saving a correction) is left alone; the run says so and exits 6.
 
+Frontmatter: the fields in `translate_fields` are translated (plain strings and
+lists of strings). Text in any OTHER field is the copy's own: a page whose
+template is driven by its frontmatter (headline, lede, lists of cards) is
+translated by a person in the copy, and no run, `--force` included, puts the
+English back over it. Dates, numbers, flags and addresses in such fields follow
+the English. When the English text behind an own string changes, the copy keeps
+its text, the run prints `ATTN … frontmatter text this tool does not translate`
+with the field paths and exits 1, and the pair is not current until a person
+has edited those strings in the copy (the next run sees the edit and clears the
+flag). A key only the copy has is kept.
+
 `STALE` pages do this by default (they carry no hand edit). An `EDITED+STALE`
 page — a hand edit the English moved past — does it only with
 `follow_english = true` in the site config, or `run --follow-english`: then the
@@ -499,6 +510,11 @@ Arabic-Indic and full-width digits; `128k` = `128,000` = `12万8千`; `49.8M` =
 word; `11pm` = `23`. A unit must not be converted: `96 °F` needs 96 in the
 translation, and a page whose English says Fahrenheit must still say so.
 
+A value written with a decimal part or a magnitude, or of 100 and more (years
+aside), must be there as often as the English block has it: a table that drops
+"$15.62" from one row is not saved by the same price in the next row. Smaller
+whole numbers and years are needed once ("93/93 checks" = "all 93 checks").
+
 What the run does about a translated block that lost a number:
 
 1. one fresh request that names the exact numbers the block must carry;
@@ -522,6 +538,10 @@ numbers, re-translates only the affected blocks or fields with the numbers
 named, replaces a block only when the new text carries them all, and backs the
 old file up. Hand-edited pages are listed and skipped unless `--hand` is
 given. `repair --dry-run` lists the pairs, parts and numbers.
+
+When the block is a list, a table or several paragraphs and its text cuts into
+the same items as the English, `repair` re-translates only the items that lack
+a number; the other items keep their text.
 
 `transforge repair --links` is a different, model-free pass: it points the
 internal links of every sibling at the page in the sibling's own language
@@ -679,6 +699,24 @@ put back from the English); the word "NSFW" only where the English has it; a
 chunk that comes back in English is asked for once more (then accepted: a
 prompt to copy may be meant to stay English); and a page that is still mostly
 English fails, for Latin-script languages too.
+
+Addresses: Markdown links (`[text](address)`) are handled like `href`: counted,
+put back from the English when the model mangles one, and given the `/<lang>/`
+prefix when the page exists in that language. A copy that carries a link or
+image address its English does not have (the prefix aside) fails, in a run and
+in `verify`, whoever wrote it: a mangled URL and a placeholder nobody filled in
+are both dead links.
+
+Never sent to the model, always put back exactly: `<pre><code>` blocks, inline
+code, fenced code, `<style>` and `<script>` blocks. A copy whose style or
+script block differs from its English (whitespace aside) fails. An inline
+`<svg>` is not sent as a piece either: the words of its `<text>` elements are
+translated one label at a time and the drawing is put back whole. A section
+too large for one request is cut between whole blocks, never inside a
+`<figure>`, `<pre>`, table, list or fence.
+
+A `no_translate` name counts as injected only when the English page does not
+carry it in any spelling ("acmetools" for "Acme Tools").
 
 One writing command per site at a time (`run`, `repair`, `baseline`, `accept`,
 `review`): a second one stands down with exit 6.
