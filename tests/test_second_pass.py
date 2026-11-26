@@ -99,14 +99,19 @@ class TestKeptHandTextIsLeftAlone(_Run):
         self.assertNotIn("HAND beta", text)       # English leads
         self.assertTrue(any("HAND beta" in b for b in self.backups()))
 
-    def test_a_hand_link_to_a_localised_page_is_kept(self):
+    def test_a_hand_link_to_an_address_the_english_lacks_fails_the_page(self):
+        # (changed after the first live run: a copy may not carry an address
+        # its English does not have, whoever wrote it -- see
+        # test_golive_leftovers.TestForeignAddresses)
         hand = ('<p>HAND see <a href="https://ja.example.org/a">A</a> and '
                 '<a href="/b/">B</a></p>')
         self.hand_edit('<p>訳:see <a href="/a/">訳:A</a>訳: and <a href="/b/">訳:B</a></p>', hand)
+        before = tf.read_text(self.sib_abs)
         write(self.src_abs, self.v1.replace("beta text", "beta v2"))
         rc, out = self.cmd(tf.cmd_run, follow_english=True)
-        self.assertEqual(rc, 0, out)
-        self.assertIn(hand, tf.read_text(self.sib_abs))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("address not in the English page: https://ja.example.org/a", out)
+        self.assertEqual(tf.read_text(self.sib_abs), before)
 
 
 class TestEnglishMovesBlocksAround(_Run):

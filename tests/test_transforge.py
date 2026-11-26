@@ -1014,7 +1014,8 @@ class TestTranslateChunkContract(unittest.TestCase):
             ["headings h2/h3", "svg open", "svg close",
              "code blocks open", "code blocks close", "inline code",
              "tables open", "tables close", "figures open", "figures close",
-             "images", "links", "src attrs", "svg path d=", "svg text elements",
+             "images", "links", "src attrs", "markdown links",
+             "style blocks", "script blocks", "svg path d=", "svg text elements",
              "markdown inline code"])
 
 
@@ -1088,8 +1089,12 @@ class TestMarkdownCodeSpanContract(unittest.TestCase):
         self.assertEqual(tf.restore_code_spans(mangled, spans), self.SRC)
 
     def test_fence_delimiters_are_not_inline_spans(self):
+        # a fence is ONE opaque block (the model never sees code), never a
+        # run of inline spans
         for text in ("```bash\n$ transforge status\n```\n", "```\ncode\n```\n"):
-            self.assertEqual(tf.mask_code_spans(text)[1], [], text)
+            masked, spans = tf.mask_code_spans(text)
+            self.assertEqual(spans, [text.rstrip("\n")], text)
+            self.assertEqual(masked, '<tfspan i="0"/>\n', text)
 
     def test_backticks_inside_an_html_code_element_are_one_span(self):
         src = '<p>read <code>the `x` flag</code> then `y`</p>'
