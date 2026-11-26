@@ -1698,6 +1698,7 @@ class Translator:
         # does about it (see translate_body / _fresh_part).
         best = None               # (text, lost) of the best faithful sample
         named = bool(_numbers)
+        echoed = False
         for attempt in range(3):
             # First pass at the configured temperature (Hunyuan-MT's card asks
             # for 0.7, and that is what makes the prose read naturally). A retry
@@ -1723,8 +1724,15 @@ class Translator:
             # passes through this (see restore_link_targets)
             text = restore_link_targets(chunk, text)
             deltas = structure_deltas(chunk, text)
-            if not deltas and mostly_english(chunk, text):
-                deltas = [("English left untranslated", 0, 1)]
+            if not deltas and not echoed and attempt < 2 and mostly_english(chunk, text):
+                # The chunk came back in English: ask once more (sampled
+                # lower). A second English answer is accepted -- some blocks
+                # are meant to stay English (a prompt to copy, a licence
+                # sentence), and failing the page for one would leave the
+                # whole page stale.
+                echoed = True
+                messages = request(named)
+                continue
             if not deltas:
                 lost = number_deltas(chunk, text, lang)
                 if not lost:
@@ -4834,6 +4842,10 @@ def cmd_single(args, sites):
                             + os.path.splitext(src_abs)[1])
     write_atomic(out_path, out)
     print(f"OK {args.lang}: {out_path}")
+    lost = [d for e in tr.number_losses for d in e["lost"]]
+    if lost:
+        print(f"ATTN {args.lang}: numbers of the English still missing after the repair "
+              "attempts: " + ", ".join(dict.fromkeys(lost)), file=sys.stderr)
     return 0
 
 

@@ -872,6 +872,13 @@ class TestEnglishLeftUntranslated(unittest.TestCase):
             out = tf.Translator(self.site(), rig).translate_chunk(self.EN, lang)
             self.assertEqual(out, good, lang)
 
+    def test_a_block_that_stays_english_is_accepted_after_one_more_try(self):
+        # a prompt the reader is meant to copy: the page must not fail for it
+        rig = _Scripted([self.EN, self.EN])
+        out = tf.Translator(self.site(), rig).translate_chunk(self.EN, "fr")
+        self.assertEqual(out, self.EN)
+        self.assertEqual(len(rig.requests), 2)
+
     def test_a_page_still_in_english_fails_verification(self):
         src = self.EN * 4
         self.assertTrue(any("mostly English" in p
