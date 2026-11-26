@@ -675,8 +675,10 @@ output-size floor of `max(200, 0.35 × source)` characters. Also: equal counts
 of block-level tags (`<p>`, `<li>`, `<td>` … — a chunk returned with every tag
 stripped fails; inline emphasis is not counted) and of Markdown headings; link
 and image targets unchanged (order is free, a mangled URL in model output is
-put back from the English); the word "NSFW" only where the English has it; and
-no chunk or page left in English (for Latin-script languages too).
+put back from the English); the word "NSFW" only where the English has it; a
+chunk that comes back in English is asked for once more (then accepted: a
+prompt to copy may be meant to stay English); and a page that is still mostly
+English fails, for Latin-script languages too.
 
 One writing command per site at a time (`run`, `repair`, `baseline`, `accept`,
 `review`): a second one stands down with exit 6.
