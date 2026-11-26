@@ -358,6 +358,7 @@ translate_fields = ["title", "excerpt"]
 | `model` | `unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q5_K_S` | Full StudioForge model id (`publisher/repo/file-stem`) |
 | `concurrency` | `"auto"` | `"auto"` = follow the server's parallel slots; an integer caps it (still clamped to the live slot count) |
 | `ctx_per_slot` | `16384` | Context per slot requested at warmup |
+| `devices` | unset | GPU indexes to pin every model load to, e.g. `[2]` (a single 24 GB card). Unset or `[]` = the rig's planner chooses, as before. See "Pinning to one GPU" below. `studioforge` backend only |
 | `temperature` | `0.3` | Sampling temperature |
 | `api_timeout` | `300` | Seconds per `/v1/chat/completions` call |
 | `priority` | `3` | Load priority tier — background, never displaces chat models |
@@ -518,6 +519,31 @@ instead of reading as "no lease"; an unreachable StudioForge or a 404/5xx on the
 `--no-warmup` skips the model load and plan check (steps 2–5), not the lease check everywhere: `run` still reads
 `/api/leases` once before the first job (exit **6** if a benchmark holds a lease), while `single` and `text` with
 `--no-warmup` make no lease check at all.
+
+### Pinning to one GPU (`devices`)
+
+`devices = [2]` keeps TransForge on GPU 2 so the other cards stay free for
+benchmarks. Can be set under `[defaults]` or per site (`devices = []` on a site
+turns it off). With it set:
+
+- The load is `load-recommended` with `allowed_devices = [2]` (the planner may
+  only use those cards; it never widens past them) and `min_slots = 1`, so a
+  24 GB card gets fewer slots instead of a refusal. `concurrency = "auto"` then
+  follows the live slot count; an integer also becomes `max_slots`. One line
+  says what it got, e.g. `pinned to GPU [2]: 2 slot(s), ctx/slot=16384`.
+  If the model is resident on other cards, TransForge unloads its own model and
+  reloads it on the pinned card; it never touches another model.
+- The lease gate looks at which cards a lease covers. A lease (benchmark or
+  not) on other cards no longer defers the run; a lease on a pinned card held
+  by someone else still does (exit **6**, holder named). A lease record that
+  lists no cards counts as covering them.
+- For the run TransForge leases the pinned cards itself under the holder
+  `transforge-run` (never forced, 10-minute idle TTL renewed while it runs) and
+  releases it on every exit: normal end, error, Ctrl-C, SIGTERM. A key that is
+  not allowed to take leases (HTTP 403/404/405) runs pinned without one.
+- `transforge status` and `transforge config` show the pinned cards.
+
+With `devices` unset, any benchmark lease on the rig still defers the run.
 
 ## Structural verification
 

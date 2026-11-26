@@ -48,6 +48,7 @@ if sys.version_info < (3, 11):
     sys.exit("transforge needs Python 3.11+")
 
 import argparse
+import atexit
 import concurrent.futures
 import copy
 import datetime as _dt
@@ -58,6 +59,7 @@ import os
 import posixpath
 import re
 import shutil
+import signal
 import threading
 import time
 import tomllib
@@ -252,6 +254,7 @@ DEFAULTS = {
     "temperature": 0.3,
     "api_timeout": 300,
     "priority": 3,                  # background load tier: never displace chat models
+    "devices": None,                # e.g. [2]: pin every model load to these GPU indexes
     "disable_thinking": True,
     "prompt_template": "instruct",  # or "hunyuan-mt" for pure-MT models
     "max_tokens_fm": 8192,
@@ -335,6 +338,19 @@ LANG_NAMES = {"ja": "Japanese", "zh": "Simplified Chinese", "es": "Spanish",
               "tr": "Turkish"}
 
 
+def parse_devices(site_name, raw):
+    """`devices` config value -> sorted unique list of GPU indexes, or None
+    (unset or empty list = no pinning, behaviour exactly as before)."""
+    if raw is None or raw == []:
+        return None
+    ok = isinstance(raw, list) and all(isinstance(d, int) and not isinstance(d, bool)
+                                       and d >= 0 for d in raw)
+    if not ok:
+        die(f"site {site_name}: devices must be a list of GPU indexes such as "
+            f"[2] (got {raw!r})")
+    return sorted(set(raw))
+
+
 class SiteConfig:
     def __init__(self, name, defaults, site):
         self.name = name
@@ -370,9 +386,13 @@ class SiteConfig:
                   "fallback_prompt_template", "api_key", "api_key_env", "backend",
                   "openai_fallback_model"):
             setattr(self, k, merged[k])
+        self.devices = parse_devices(name, merged.get("devices"))
         if self.backend not in ("studioforge", "openai"):
             die(f"site {name}: backend must be \"studioforge\" or \"openai\" "
                 f"(got {self.backend!r})")
+        if self.openai and self.devices:
+            die(f"site {name}: `devices` pins GPUs on a StudioForge rig and "
+                "cannot be combined with backend = \"openai\"")
         if self.openai:
             # `fallback_model` names a RIG model; never send it to a cloud API.
             self.fallback_model = self.openai_fallback_model
@@ -606,10 +626,39 @@ def scan_site(site, manifest):
 
 
 # --------------------------------------------------------------- rig client
+# Holder name of the lease TransForge takes on its pinned cards. Its family
+# (the text before the first "-" or ":") is "transforge": never "crucibleforge"
+# or "benchmark", so no benchmark tool counts it as its own and none of its
+# gates mistakes it for a benchmark lease.
+TF_LEASE_HOLDER = "transforge-run"
+TF_LEASE_TTL_S = 600
+
+
+def _install_sigterm_exit():
+    """SIGTERM -> normal interpreter exit, so atexit releases the lease."""
+    try:
+        if signal.getsignal(signal.SIGTERM) == signal.SIG_DFL:
+            signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    except ValueError:
+        pass                          # not the main thread
+
+
+def _holder_family(holder):
+    return re.split(r"[-:]", str(holder or ""), maxsplit=1)[0].strip().lower()
+
+
+def _lease_ident(lease):
+    for k in ("lease_id", "id"):
+        if isinstance(lease, dict) and lease.get(k):
+            return str(lease[k])
+    return None
+
+
 class Rig:
     def __init__(self, site):
         self.base = site.endpoint.rstrip("/")
         self.site = site
+        self._lease_id = None
 
     def _req(self, method, path, body=None, need_key=False, timeout=30):
         headers = {"Content-Type": "application/json"}
@@ -713,6 +762,94 @@ class Rig:
                 return l
         return None
 
+    # ---- pinned devices (config `devices`) ---------------------------------
+    @property
+    def pinned(self):
+        return None if self.site.openai else self.site.devices
+
+    def _covers_pinned(self, lease):
+        """True when a lease record touches one of our pinned cards. A record
+        that does not say which cards it holds is assumed to cover them
+        (fail closed)."""
+        devs = lease.get("devices") if isinstance(lease, dict) else None
+        if not isinstance(devs, list):
+            return True
+        try:
+            return bool(set(int(d) for d in devs) & set(self.pinned))
+        except (TypeError, ValueError):
+            return True
+
+    def blocking_lease(self):
+        """The lease that makes this run stand down, or None.
+
+        Without `devices`: any benchmark lease (bench_lease(), as always).
+        With `devices`: any lease, benchmark or not, that covers one of the
+        pinned cards and is not the one this process took; a lease on other
+        cards never blocks."""
+        if not self.pinned:
+            return self.bench_lease()
+        for l in self.leases():
+            if self._lease_id and _lease_ident(l) == self._lease_id:
+                self.touch_lease()
+                continue
+            if self._covers_pinned(l):
+                return l
+        return None
+
+    def take_lease(self):
+        """Lease the pinned cards for this run under TF_LEASE_HOLDER so nobody
+        plans onto them mid-run. Released by release_lease() (also at exit and
+        on SIGTERM). Never forced. A busy/leased card is a stand-down
+        (exit 6); a key without lease rights runs on without a lease."""
+        if self._lease_id or not self.pinned:
+            return
+        body = {"devices": list(self.pinned), "model_ids": [self.site.model],
+                "holder": TF_LEASE_HOLDER, "reason": "transforge site translation",
+                "idle_ttl_s": TF_LEASE_TTL_S, "priority": self.site.priority,
+                "force": False}
+        try:
+            data = self._req("POST", "/api/leases", body=body, need_key=True, timeout=600)
+        except urllib.error.HTTPError as e:
+            if e.code in (403, 404, 405):
+                e.close()
+                print(f"warning: could not take a GPU lease (HTTP {e.code}); "
+                      "running pinned without one", file=sys.stderr)
+                return
+            if e.code == 401:
+                raise
+            code, retry, lease, body_txt = sf_error(e)
+            if e.code == 409 or code in ("gpu_leased", "lease_conflict", "lease_vacating"):
+                who = (lease or {}).get("holder") or "another holder"
+                print(f"rig leased by '{who}' — backing off", file=sys.stderr)
+                sys.exit(6)
+            raise RuntimeError(f"lease failed: HTTP {e.code} [{code or '-'}]: {body_txt}")
+        lid = _lease_ident(data) or _lease_ident((data or {}).get("lease"))
+        if not lid:
+            raise RuntimeError("lease created but the reply carries no lease id")
+        self._lease_id = lid
+        atexit.register(self.release_lease)
+        _install_sigterm_exit()
+
+    def touch_lease(self):
+        if not self._lease_id:
+            return
+        try:
+            self._req("POST", f"/api/leases/{urllib.parse.quote(self._lease_id, safe='')}/touch",
+                      body={}, need_key=True, timeout=15)
+        except Exception:
+            pass                      # best effort: the TTL is the backstop
+
+    def release_lease(self):
+        """Idempotent; never raises (runs from atexit and signal paths)."""
+        lid, self._lease_id = self._lease_id, None
+        if not lid:
+            return
+        try:
+            self._req("DELETE", f"/api/leases/{urllib.parse.quote(lid, safe='')}",
+                      need_key=True, timeout=30)
+        except Exception as e:
+            print(f"warning: could not release GPU lease {lid}: {e}", file=sys.stderr)
+
     def loaded_row(self, model_id):
         for row in self.status().get("loaded", []):
             if row.get("model_id") == model_id or row.get("id") == model_id:
@@ -730,11 +867,20 @@ class Rig:
         self._req("POST", f"/api/models/{urllib.parse.quote(model_id, safe='')}/unload",
                   body={}, need_key=True, timeout=120)
 
-    def load_recommended(self, model_id, ctx_size, priority):
+    def load_recommended(self, model_id, ctx_size, priority, devices=None, max_slots=None):
+        body = {"ctx_size": ctx_size, "priority": priority}
+        if devices:
+            # `allowed_devices` bounds the planner to these cards (it narrows,
+            # never widens); `min_slots: 1` lets it descend to fewer slots
+            # instead of refusing, `max_slots` caps an integer `concurrency`.
+            body["allowed_devices"] = [int(d) for d in devices]
+            body["min_slots"] = 1
+            if max_slots:
+                body["max_slots"] = int(max_slots)
         return self._req(
             "POST",
             f"/api/models/{urllib.parse.quote(model_id, safe='')}/load-recommended",
-            body={"ctx_size": ctx_size, "priority": priority}, need_key=True, timeout=600)
+            body=body, need_key=True, timeout=600)
 
     def wait_ready(self, model_id, timeout_s=900):
         t0 = time.time()
@@ -816,6 +962,12 @@ class Rig:
         raise RuntimeError(last_err)
 
 
+def _gate_lease(site, rig):
+    """The lease that makes a run stand down. Unpinned: a benchmark lease on
+    the rig. Pinned (`devices`): any lease on the pinned cards."""
+    return rig.blocking_lease() if site.devices else rig.bench_lease()
+
+
 def warmup(site, rig, quiet=False):
     """Ensure the configured model is resident on a sane plan. Returns worker
     count. Never displaces a busy/pinned resident; backs off for bench leases.
@@ -828,7 +980,7 @@ def warmup(site, rig, quiet=False):
                   file=sys.stderr)
             sys.exit(5)
         return max(1, int(site.concurrency))
-    lease = rig.bench_lease()
+    lease = _gate_lease(site, rig)
     if lease:
         print(f"rig leased by '{lease.get('holder')}' — backing off", file=sys.stderr)
         sys.exit(6)
@@ -839,6 +991,8 @@ def warmup(site, rig, quiet=False):
         hint = f" nearest: {near[:3]}" if near else ""
         print(f"model not on rig: {site.model}{hint}", file=sys.stderr)
         sys.exit(5)
+    if site.devices:
+        return _warmup_pinned(site, rig, quiet)
     par = rig.live_parallel(site.model)
     desired_min = 2 if site.concurrency == "auto" else 1
     if par >= desired_min:
@@ -866,9 +1020,18 @@ def warmup(site, rig, quiet=False):
         rig.unload(site.model)
     if not quiet:
         print(f"loading {site.model} at ctx/slot={site.ctx_per_slot} (priority {site.priority})")
+    _load_with_retries(rig, lambda: rig.load_recommended(
+        site.model, site.ctx_per_slot, site.priority))
+    rig.wait_ready(site.model)
+    return workers_for(site, rig)
+
+
+def _load_with_retries(rig, load):
+    """Run `load()` (one load-recommended call), waiting out 503/507 holds.
+    A benchmark lease on the card = stand down (exit 6)."""
     for attempt in range(6):
         try:
-            rig.load_recommended(site.model, site.ctx_per_slot, site.priority)
+            load()
             break
         except urllib.error.HTTPError as e:
             if e.code in (401, 403):
@@ -878,7 +1041,7 @@ def warmup(site, rig, quiet=False):
                 # A benchmark lease means stand down (exit 6, same as the
                 # lease gate above); any other holder is waited for by
                 # retry_after_s, never poked blindly.
-                if _is_bench_lease(lease or {}):
+                if _is_bench_lease(lease or {}) or getattr(rig, "pinned", None):
                     print(f"rig leased by '{(lease or {}).get('holder')}' "
                           f"[{(lease or {}).get('kind')}] — backing off", file=sys.stderr)
                     sys.exit(6)
@@ -892,8 +1055,49 @@ def warmup(site, rig, quiet=False):
                 time.sleep(max(2.0, min(float(retry), 60.0)))
                 continue
             raise RuntimeError(f"load failed: HTTP {e.code} [{code or '-'}]: {body}")
-    rig.wait_ready(site.model)
-    return workers_for(site, rig)
+    return
+
+
+def _warmup_pinned(site, rig, quiet):
+    """warmup() when `devices` is set: lease the pinned cards, then load the
+    model onto them only. Slots follow what fits: a 24 GB card gets fewer
+    slots, never another card."""
+    if not rig.api_key():
+        raise RuntimeError("`devices` is set but there is no StudioForge API key "
+                           "to place the model with")
+    rig.take_lease()
+    pins = set(site.devices)
+    row = rig.loaded_row(site.model)
+    plan = (row or {}).get("plan") or {}
+    on = {int(d) for d in (plan.get("devices") or [])}
+    ctx = int(plan.get("ctx_per_slot") or plan.get("ctx_size") or 0)
+    if (row and on and on <= pins and int(plan.get("parallel") or 0) >= 1
+            and (not ctx or ctx >= int(site.ctx_per_slot))):
+        if row.get("state") != "ready":
+            rig.wait_ready(site.model)
+    else:
+        if row:
+            if not quiet:
+                print(f"re-planning: {site.model} is resident on GPU {sorted(on) or '?'}, "
+                      f"outside the pinned GPU {sorted(pins)}; unloading it")
+            rig.unload(site.model)
+        if not quiet:
+            print(f"loading {site.model} on GPU {sorted(pins)} only at "
+                  f"ctx/slot={site.ctx_per_slot} (priority {site.priority})")
+        cap = None if site.concurrency == "auto" else int(site.concurrency)
+        _load_with_retries(rig, lambda: rig.load_recommended(
+            site.model, site.ctx_per_slot, site.priority,
+            devices=site.devices, max_slots=cap))
+        rig.wait_ready(site.model)
+    live = (rig.loaded_row(site.model) or {}).get("plan") or {}
+    got = {int(d) for d in (live.get("devices") or [])}
+    if got and not got <= pins:
+        raise RuntimeError(f"{site.model} is serving on GPU {sorted(got)}, outside the "
+                           f"pinned GPU {sorted(pins)}; refusing to run")
+    workers = workers_for(site, rig)
+    print(f"pinned to GPU {sorted(pins)}: {live.get('parallel') or workers} slot(s), "
+          f"ctx/slot={live.get('ctx_per_slot') or live.get('ctx_size')}")
+    return workers
 
 
 def workers_for(site, rig):
@@ -2471,6 +2675,17 @@ def prune_manifest(manifest, rows):
 
 
 def cmd_run(args, sites):
+    """Run the site; whatever lease the run took on its pinned cards is
+    released on every way out (normal end, error, Ctrl-C)."""
+    box = []
+    try:
+        return _cmd_run(args, sites, box)
+    finally:
+        for r in box:
+            r.release_lease()
+
+
+def _cmd_run(args, sites, box):
     site = pick_site(sites, args.site)
     manifest = Manifest(site.name)
     langs = args.langs or site.languages
@@ -2517,12 +2732,14 @@ def cmd_run(args, sites):
         return 0
 
     rig = Rig(site)
+    if site.devices:
+        box.append(rig)       # only a pinned run can hold a lease
     try:
         if args.no_warmup:
             # --no-warmup skips the model load, not the benchmark gate: without
             # this read the first minute of jobs (the in-run gate re-reads only
             # every 60 s) started with no lease check at all.
-            lease = rig.bench_lease()
+            lease = _gate_lease(site, rig)
             if lease:
                 print(f"rig leased by '{lease.get('holder')}' — backing off",
                       file=sys.stderr)
@@ -2566,7 +2783,7 @@ def cmd_run(args, sites):
                 return False
             lease_state["checked"] = time.time()
         try:
-            lease = rig.bench_lease()
+            lease = _gate_lease(site, rig)
         except RigAuthError as e:
             # fail closed: cannot read the lease list -> stop starting jobs
             with lock:
@@ -2824,7 +3041,8 @@ def cmd_status(args, sites):
             counts.setdefault(lang, {s: 0 for s in STATE_ORDER})[state] += 1
         n_src = len({k[0] for k in rows})
         print(f"site {site.name}: {n_src} source pages x {len(site.languages)} "
-              f"languages | model {site.model}")
+              f"languages | model {site.model}"
+              + (f" | pinned to GPU {site.devices}" if site.devices else ""))
         print(f"  {'lang':6} " + " ".join(f"{s.lower():>{STATE_W}}" for s in STATE_ORDER))
         for lang in site.languages:
             c = counts.get(lang, {s: 0 for s in STATE_ORDER})
@@ -3008,7 +3226,10 @@ def cmd_text(args, sites):
 def cmd_warmup(args, sites):
     site = pick_site(sites, args.site)
     rig = Rig(site)
-    workers = warmup(site, rig)
+    try:
+        workers = warmup(site, rig)
+    finally:
+        rig.release_lease()           # the model stays loaded; the lease is for a run
     print(f"ready: {site.model} — {workers} worker slot(s)")
     return 0
 
@@ -3101,7 +3322,7 @@ def cmd_config(args, sites):
         for k in ("root", "content_dirs", "languages", "model", "endpoint",
                   "concurrency", "ctx_per_slot", "prompt_template", "temperature",
                   "no_translate", "link_dirs", "retry_on_verify_fail",
-                  "fallback_model", "fallback_prompt_template"):
+                  "fallback_model", "fallback_prompt_template", "devices"):
             print(f"  {k} = {getattr(site, k)}")
         src = Rig(site).api_key_source()
         print(f"  api_key = {'(set; from ' + src + ')' if src else '(not set)'}")

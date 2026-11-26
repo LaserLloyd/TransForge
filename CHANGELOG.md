@@ -6,6 +6,12 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
 ## Unreleased
 
 ### Added
+- `devices = [N]` (defaults or per site): pin every model load to named GPU
+  cards (`load-recommended` with `allowed_devices`, `min_slots = 1`), so
+  translation can share a rig with benchmarks. A lease on other cards no longer
+  defers the run; one on a pinned card still does (exit 6). The run leases the
+  pinned cards as `transforge-run` and always releases the lease. `status` and
+  `config` show the pinned cards.
 - One built-in language-name table (adds ko, ru, id, vi, tr, uk); `lang_names`
   in the config only overrides it, and a listed language with no name is a
   config error. Script check for ru/uk (Cyrillic) and a cheap echo guard for the
