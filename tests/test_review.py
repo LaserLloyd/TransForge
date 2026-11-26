@@ -465,6 +465,27 @@ class TestCmdReview(ReviewHarness):
         self.assertEqual(self.run_review(), 1)
         self.assertEqual(self.read(self.out_rel), before)
 
+    def test_correction_that_drops_a_number_is_rejected(self):
+        src = SRC_DOC.replace("Short and sharp.", "Scored 21.7 in 51 runs.")
+        ja = JA_DOC.replace("短い。", "51回で21.7点。")
+        self.write(self.src_rel, src)
+        self.write(self.out_rel, ja)
+        m = tf.Manifest("t")
+        e = m.get(self.src_rel, "ja")
+        e.update(src_sha=tf.sha256_text(src), out_sha=tf.sha256_text(ja))
+        m.set(self.src_rel, "ja", e)
+        m.save()
+        parts, _, _ = rv.extract_sections(ja, rv.REVIEW_DEFAULT_SECTIONS)
+        reply = dict(parts)
+        reply["excerpt"] = "高得点でした。"                 # "improved", numbers gone
+        FakeClient.next_reply = json.dumps(reply, ensure_ascii=False, default=str)
+        self.assertEqual(self.run_review(), 1)
+        self.assertEqual(self.read(self.out_rel), ja)
+        reply["excerpt"] = "51回の実行で21.7点でした。"     # numbers kept: applied
+        FakeClient.next_reply = json.dumps(reply, ensure_ascii=False, default=str)
+        self.assertEqual(self.run_review(), 0)
+        self.assertIn("51回の実行で21.7点でした。", self.read(self.out_rel))
+
     def test_structural_damage_rejected(self):
         parts, _, _ = rv.extract_sections(JA_DOC, rv.REVIEW_DEFAULT_SECTIONS)
         reply = dict(parts)

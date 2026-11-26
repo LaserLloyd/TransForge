@@ -563,6 +563,20 @@ def cmd_review(args, sites):
                 stats["fail"] += 1
                 exit_code = 1
                 continue
+            # ...and on the numbers: a "correction" that drops a number the
+            # translation carried is not a correction.
+            lost = []
+            for k in changed:
+                en_k = tfmod._field_text(src_common.get(k))
+                had = set(tfmod.number_deltas(en_k, tfmod._field_text(common.get(k)), lang))
+                lost += [d for d in tfmod.number_deltas(
+                    en_k, tfmod._field_text(fixed.get(k)), lang) if d not in had]
+            if lost:
+                print(f"WARN {lang} {rel_src}: reviewed text lost number(s) "
+                      + ", ".join(lost[:8]) + ", keeping original", file=sys.stderr)
+                stats["fail"] += 1
+                exit_code = 1
+                continue
             tfmod.backup_existing(site, out_abs, stamp)
             tfmod.write_atomic(out_abs, new_text)
             new_parts, _, _ = extract_sections(new_text, rc.sections)
