@@ -384,6 +384,7 @@ class TestNumberValues(unittest.TestCase):
             ("1,543M cached", "1,543 Milliarden im Cache", "de"),
             ("93/93 checks pass", "alle 93 Prüfungen bestanden", "de"),
             ("at 11pm", "um 23 Uhr", "de"),
+            ("at 11 p.m. sharp", "à 23 h pile", "fr"),
             ("running 24/7", "im Dauerbetrieb", "de"),
             ("the 200th time", "zum x-ten Mal", "de"),
             ("i18n, K3, v0.1.0 and sha256", "Mehrsprachigkeit, K3", "de"),
@@ -400,6 +401,7 @@ class TestNumberValues(unittest.TestCase):
             ("21.7 at $0.32", "27,1 für 0,32 $", "de", ["21.7"]),
             ("as of 2026-11-26", "на 25 ноября 2026 года", "ru", ["26"]),
             ("128k tokens", "128 Token", "de", ["128k"]),
+            ("wrong at 11pm.", "falsch um Mitternacht.", "de", ["11pm"]),
         ]
         for src, out, lang, want in cases:
             self.assertEqual(self.lost(src, out, lang), want, (src, out, lang))
@@ -694,6 +696,15 @@ class TestRepairCommand(_Run):
         self.cmd(tf.cmd_accept, files=[self.rel])
         rc, out = self.repair(dry_run=True)
         self.assertIn("nothing to repair", out)
+
+    def test_a_number_elsewhere_on_a_page_without_headings_does_not_hide_the_loss(self):
+        en = ("---\ntitle: T\n---\n\n" + f"<p>{FILLER}</p>\n\n<p>refused 51 requests</p>\n\n"
+              "<p>one</p>\n\n<p>two</p>\n\n<p>later, 51 again</p>\n")
+        write(self.src_abs, en)
+        write(self.sib_abs, fake_ja(en).replace("訳:refused 51 requests", "訳:refused requests"))
+        self.cmd(tf.cmd_accept, files=[self.rel])
+        rc, out = self.repair(dry_run=True)
+        self.assertIn("1 part(s) to re-translate for the numbers 51", out)
 
     def test_report_counts_pairs_that_need_a_repair(self):
         rc, rep = self.cmd(tf.cmd_report, append=None)

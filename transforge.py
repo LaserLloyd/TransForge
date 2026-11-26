@@ -2229,7 +2229,7 @@ def _number_prose(text):
 _NUM_ISO_DATE_RE = re.compile(r"(?<!\d)(\d{4})-(\d{2})-(\d{2})(?!\d)")
 _NUM_TOKEN_RE = re.compile(r"\d+(?:[.,]\d+)*")
 _NUM_SPACED_RE = re.compile(r"(?<![\d.,])\d{1,3}(?:[    '’]\d{3})+(?!\d)")
-_NUM_AMPM_RE = re.compile(r"\s?([ap])\.?m\b\.?", re.I)
+_NUM_AMPM_RE = re.compile(r"\s?([ap])(?:\.m\.|m)(?![A-Za-z])", re.I)
 # Magnitude after a number. The ENGLISH side is read strictly (128k, 16.3M,
 # 120B, 2 million); the translation side loosely, every language of the table
 # at once and with any ending ("120 milyarlık", "5,8 bine", "70-Milliarden-"):
@@ -2623,9 +2623,12 @@ def number_repair_plan(site, source_text, sibling_text, lang):
     nothing is missing; (None, reason) when the page cannot be cut the same
     way as its English.
 
-    A number counts as missing from a block only when the sibling's whole
-    SECTION does not carry it either: a translation may move a sentence to
-    the neighbouring paragraph, and that is not a loss."""
+    A number counts as missing from a block only when the sibling's block
+    AND its two neighbours do not carry it: a translation may move a sentence
+    to the paragraph before or after, and that is not a loss. (The whole
+    section is too wide a net: two pages in five have no <h2>, so their one
+    section is the page, and "51" somewhere on the page says nothing about
+    the paragraph that dropped "51 requests".)"""
     efm_text, ebody = split_frontmatter(source_text)
     sfm_text, sbody = split_frontmatter(sibling_text)
     en = h2_sections(ebody)
@@ -2651,24 +2654,30 @@ def number_repair_plan(site, source_text, sibling_text, lang):
         return None, None
     sections, blocks, prev = {}, {}, {}
     for e, t in zip(en, sib):
-        sec_lost = number_deltas(e, t, lang)
-        if not sec_lost:
-            sections.setdefault(section_sha(e), t)
-            continue
         eb, tb = text_blocks(e), text_blocks(t)
         if len(eb) != len(tb):
-            prev[section_sha(e)] = t
-            lost_all += sec_lost
-            parts += 1
+            sec_lost = number_deltas(e, t, lang)
+            if sec_lost:                   # blocks do not line up: the section is the unit
+                prev[section_sha(e)] = t
+                lost_all += sec_lost
+                parts += 1
+            else:
+                sections.setdefault(section_sha(e), t)
             continue
-        for be, bt in zip(eb, tb):
-            bl = [d for d in number_deltas(be, bt, lang) if d in sec_lost]
+        hit = False
+        for j, (be, bt) in enumerate(zip(eb, tb)):
+            bl = number_deltas(be, bt, lang)
+            if bl:
+                bl = number_deltas(be, "\n\n".join(tb[max(0, j - 1):j + 2]), lang)
             if bl:
                 prev[section_sha(be)] = bt
                 lost_all += bl
                 parts += 1
+                hit = True
             else:
                 blocks.setdefault(section_sha(be), bt)
+        if not hit:
+            sections.setdefault(section_sha(e), t)
     if not prev and not prev_fields:
         return None, None
     for sha in prev:                       # an affected part is never also "kept"
