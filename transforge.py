@@ -4517,6 +4517,17 @@ def cmd_baseline(args, sites):
     the English the sibling lacks are listed ("check"); `repair --hand` fixes
     those parts. Records that rest on file dates for an English page edited
     shortly before the sibling was saved are listed too: read those by eye.
+
+      * --adopt-updated: a sibling the tool has a record for, that a person
+        edited AFTER its English changed and that carries the current
+        English's headings, links, code spans and numbers, is recorded as
+        following the current English (marked `hand`, listed as "adopted").
+        Without the switch such a pair stays EDITED+STALE and follow_english
+        re-translates every block whose English changed -- including blocks
+        the person had already brought up to date. The evidence is the file
+        date plus the matching content: a change of wording alone that the
+        person missed cannot be seen. Use it when you know the hand update
+        was complete.
     """
     site = pick_site(sites, args.site)
     manifest = Manifest(site.name)
@@ -4535,7 +4546,7 @@ def cmd_baseline(args, sites):
                     continue
     snap_root = os.path.expanduser(args.untracked_from) if args.untracked_from else None
     n_old = n_hand = 0
-    skipped, check, dated = [], [], []
+    skipped, check, dated, adopted = [], [], [], []
     for rel in sources:
         for lang in site.languages:
             out_rel = sibling_path(rel, lang)
@@ -4543,6 +4554,24 @@ def cmd_baseline(args, sites):
             if not os.path.isfile(out_abs):
                 continue
             e = manifest.get(rel, lang)
+            if e is not None and getattr(args, "adopt_updated", False):
+                src_abs = os.path.join(site.root, rel)
+                cur, sib = read_text(src_abs), read_text(out_abs)
+                touched = sha256_text(sib) != e.get("out_sha") or bool(e.get("hand"))
+                if (e.get("src_sha") != sha256_text(cur) and touched
+                        and not e.get("attention")
+                        and os.path.getmtime(out_abs) >= os.path.getmtime(src_abs)
+                        and not skeleton_deltas(cur, sib, lang, site)
+                        and number_repair_plan(site, cur, sib, lang) == (None, None)):
+                    base = section_baseline(site, cur, sib)
+                    if base:
+                        hours = (os.path.getmtime(out_abs) - os.path.getmtime(src_abs)) / 3600.0
+                        manifest.set(rel, lang, {
+                            **e, **base, "src_sha": sha256_text(cur),
+                            "out_sha": sha256_text(sib), "hand": True,
+                            "adopted_at": now_iso(), "adopted_from": e.get("src_sha")})
+                        adopted.append((lang, rel, hours))
+                        continue
             if e is not None:
                 if e.get("src_sections") or not index:
                     continue
@@ -4601,8 +4630,13 @@ def cmd_baseline(args, sites):
               "edited less than 3 days before the sibling was saved. Read these by eye:")
         for lang, rel, hours in sorted(dated, key=lambda d: d[2])[:80]:
             print(f"    dated   {lang} {rel}: sibling saved {hours:.1f} h after the English")
+    for lang, rel, hours in adopted[:200]:
+        print(f"  adopted {lang} {rel}: edited by hand {hours:.1f} h after the English "
+              "changed and carries its headings, links, code and numbers")
     print(f"baseline: {n_cur} from the current English, {n_old} from old English, "
-          f"{n_hand} hand-made record(s); {len(skipped)} skipped, "
+          f"{n_hand} hand-made record(s)"
+          + (f", {len(adopted)} hand-updated pair(s) adopted as current" if adopted else "")
+          + f"; {len(skipped)} skipped, "
           f"{len(check)} with numbers to check"
           + (" (dry run: nothing written)" if args.dry_run else ""))
     if not args.dry_run:
@@ -5089,6 +5123,10 @@ def main():
                    help="backup trees to search for the old English by hash")
     p.add_argument("--untracked-from", metavar="DIR",
                    help="site snapshot the hand-made (untracked) siblings were made from")
+    p.add_argument("--adopt-updated", action="store_true",
+                   help="record hand-edited siblings that already match the current "
+                        "English (edited after it changed; same headings, links, code "
+                        "and numbers) as following it")
     p.add_argument("--dry-run", action="store_true")
     p = sub.add_parser("warmup"); common(p, langs=False)
     p = sub.add_parser("models"); common(p, langs=False)

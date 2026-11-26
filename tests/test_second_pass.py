@@ -230,6 +230,56 @@ class TestBaselineNeedsMoreThanAFileDate(_Run):
         self.assertIn("rest on file dates", out)
 
 
+class TestAdoptHandUpdatedPairs(_Run):
+    """A person brought a sibling up to date by hand after the English
+    changed. Without --adopt-updated the pair is EDITED+STALE and following
+    the English would re-translate the block the person just wrote."""
+
+    def setUp(self):
+        super().setUp()
+        write(self.src_abs, page("intro", "scored 21.7", "beta"))
+        self.cmd(tf.cmd_run)
+        write(self.src_abs, page("intro", "scored 22.4", "beta"))
+        os.utime(self.src_abs, (1000, 1000))
+
+    def baseline(self, **kw):
+        base = dict(from_dirs=None, untracked_from=None, dry_run=False, adopt_updated=True)
+        base.update(kw)
+        return self.cmd(tf.cmd_baseline, **base)
+
+    def test_updated_sibling_is_adopted_and_not_retranslated(self):
+        write(self.sib_abs, tf.read_text(self.sib_abs).replace("訳:scored 21.7",
+                                                               "HAND scored 22.4"))
+        os.utime(self.sib_abs, (2000, 2000))
+        self.assertEqual(self.state(), "EDITED+STALE")
+        rc, out = self.baseline()
+        self.assertIn("1 hand-updated pair(s) adopted", out)
+        self.assertEqual(self.state(), "EDITED")
+        n0 = len(self.sent())
+        self.cmd(tf.cmd_run, follow_english=True)
+        self.assertEqual(self.sent()[n0:], [])
+        self.assertIn("HAND scored 22.4", tf.read_text(self.sib_abs))
+
+    def test_not_adopted_without_the_switch_or_without_the_new_number(self):
+        write(self.sib_abs, tf.read_text(self.sib_abs).replace("訳:scored 21.7",
+                                                               "HAND scored 21.7"))
+        os.utime(self.sib_abs, (2000, 2000))
+        rc, out = self.baseline()                 # still says 21.7: not up to date
+        self.assertNotIn("adopted", out)
+        self.assertEqual(self.state(), "EDITED+STALE")
+        write(self.sib_abs, tf.read_text(self.sib_abs).replace("21.7", "22.4"))
+        os.utime(self.sib_abs, (2000, 2000))
+        rc, out = self.baseline(adopt_updated=False)
+        self.assertEqual(self.state(), "EDITED+STALE")
+
+    def test_a_sibling_older_than_the_english_edit_is_not_adopted(self):
+        write(self.sib_abs, tf.read_text(self.sib_abs).replace("訳:scored 21.7",
+                                                               "HAND scored 22.4"))
+        os.utime(self.sib_abs, (500, 500))
+        self.baseline()
+        self.assertEqual(self.state(), "EDITED+STALE")
+
+
 # ------------------------------------------------------------------ catalogs
 class TestLockedStringsKeepTheHandText(_Run):
     def setUp(self):
