@@ -22,8 +22,9 @@ Contract pinned here:
   * STALE pages do this by default (they carry no hand edit to lose);
     EDITED+STALE pages and hand-locked catalog strings follow English only
     behind `follow_english` (off by default);
-  * numbers lost in translation trigger one chunk retry and a WARN, never a
-    page failure.
+  * numbers lost in translation are repaired by the run (see
+    test_second_pass.py); a page whose number cannot be got across is written
+    but never marked current.
 """
 import argparse
 import contextlib
@@ -216,8 +217,10 @@ class TestStaleReusesUnchangedSections(_Site):
         self.assertEqual(rc, 0, out)
         self.assertGreaterEqual(len(self.sent()[n0:]), 3)
 
-    def test_a_section_whose_markup_no_longer_matches_is_retranslated(self):
-        # the stored sibling section lost a link the English section has
+    def test_a_section_whose_markup_no_longer_matches_is_still_kept(self):
+        # the stored sibling section lost a link the English section has: its
+        # English did not change, so it is not this run's to redo (second pass:
+        # re-translating it threw hand corrections away)
         write(self.src_abs, page("intro 1", 'alpha <a href="/x/">l</a>', "beta text"))
         self.cmd(tf.cmd_run, force=True, files=[self.rel])
         sib = tf.read_text(self.sib_abs).replace('<a href="/x/">訳:l</a>', "訳:l")
@@ -231,7 +234,8 @@ class TestStaleReusesUnchangedSections(_Site):
         n0 = len(self.sent())
         rc, out = self.cmd(tf.cmd_run)
         self.assertEqual(rc, 0, out)
-        self.assertTrue(any("alpha" in s for s in self.sent()[n0:]))
+        self.assertFalse(any("alpha" in s for s in self.sent()[n0:]))
+        self.assertIn("訳:intro 2", tf.read_text(self.sib_abs))
 
 
 # ------------------------------------------------- blocks inside a section
@@ -436,7 +440,7 @@ class TestNumbers(unittest.TestCase):
     def test_lost_number_is_reported(self):
         self.assertEqual(tf.number_deltas("<p>It scored 21.7 at $0.32.</p>",
                                           "<p>Es erzielte 27,1 für 0,32 $.</p>", "de"),
-                         ["21"])
+                         ["21.7"])
 
     def test_local_number_formats_are_not_losses(self):
         src = "<p>1,915 tests on 2026-10-09, 159.2 s, 93/93</p>"
@@ -468,7 +472,7 @@ class TestNumbers(unittest.TestCase):
         site = tf.SiteConfig("t", {}, {"translate_fields": ["title"]})
         src = '---\ntitle: "Scores 15.3"\n---\n\n<p>x</p>\n'
         out = '---\ntitle: "Punktzahl"\n---\n\n<p>x</p>\n'
-        self.assertEqual(tf.number_problems(src, out, "de", site), ["15"])
+        self.assertEqual(tf.number_problems(src, out, "de", site), ["15.3"])
 
 
 class TestChunkRetriesOnLostNumbers(unittest.TestCase):
@@ -498,8 +502,8 @@ class TestChunkRetriesOnLostNumbers(unittest.TestCase):
         self.assertEqual(rig.calls, 2)
 
 
-class TestRunWarnsAndRecordsLostNumbers(_Site):
-    def test_warn_and_manifest_check(self):
+class TestRunFlagsLostNumbers(_Site):
+    def test_flag_in_output_manifest_and_report(self):
         write(self.src_abs, page("score 21.7", "a", "b"))
 
         class NumberEater(FakeRig):
@@ -510,11 +514,12 @@ class TestRunWarnsAndRecordsLostNumbers(_Site):
                 return r
         tf.Rig = lambda s: self.rigs.append(NumberEater(s)) or self.rigs[-1]
         rc, out = self.cmd(tf.cmd_run)
-        self.assertEqual(rc, 0, out)
-        self.assertIn("numbers missing", out)
-        self.assertEqual(self.manifest().get(self.rel, "ja")["check"]["numbers"], ["21"])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("numbers still missing", out)
+        self.assertEqual(self.manifest().get(self.rel, "ja")["attention"]["numbers"],
+                         ["21.7"])
         rc, rep = self.cmd(tf.cmd_report, append=None)
-        self.assertIn("numbers to check", rep)
+        self.assertIn("NEED ATTENTION", rep)
 
 
 # ------------------------------------------------- failure memory / order

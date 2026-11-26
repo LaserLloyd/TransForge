@@ -21,6 +21,11 @@ Commands:
   text     [TEXT] --to LANG [--from LANG]  translate stdin/arg as PLAIN TEXT
            [--model ID] [--json]           (no frontmatter/HTML rules; a
                                             pasted paragraph or chat export)
+  repair   [--site X] [--langs ..] [--files ..] [--hand] [--dry-run]
+                                           re-translate only the parts of translated
+                                           pages that lost a number of the English
+  baseline [--from DIR..] [--untracked-from DIR] [--dry-run]
+                                           record what each sibling was made from
   accept   [--site X] [--files ..|--all]   record existing siblings as current
   verify   [--site X]                      re-run structural checks on outputs
   warmup   [--site X]                      ensure the model is loaded well
@@ -32,9 +37,12 @@ Auth:   StudioForge API key -> `Authorization: Bearer` on every request:
         $TRANSFORGE_LLM_API_KEY (or $STUDIOFORGE_API_KEY, or `api_key_env` /
         `api_key` in the config). The old X-MCP-Pin credential was removed in 0.3.0.
 
-Exit codes: 0 ok · 1 translation/verify failures · 2 usage/config (also: the
-            server refused credentials / the lease list with 401/403) ·
-            4 rig unreachable · 5 model missing on rig · 6 rig leased (backoff) ·
+Exit codes: 0 ok · 1 translation/verify failures, or a page written with a
+            number still missing (not marked current) · 2 usage/config (also:
+            the server refused credentials / the lease list with 401/403) ·
+            4 rig unreachable · 5 model missing on rig · 6 deferred, nothing is
+            wrong (the GPU is leased, another transforge command holds the
+            site, or a sibling changed during the run): run again later ·
             8 cloud plan exhausted (HTTP 402 on `backend = "openai"`; no retry,
             wait for the plan window to reset)
 
@@ -611,7 +619,9 @@ def classify(site, manifest, rel_src, lang):
     # `hand`: a sibling made by hand and recorded by `baseline --untracked-from`
     # -- protected like a hand edit from the first day.
     edited = out_sha != entry.get("out_sha") or bool(entry.get("hand"))
-    stale = src_sha != entry.get("src_sha")
+    # `attention`: this page was written with a number of its English still
+    # missing (see _cmd_run). It is not current, whatever the hashes say.
+    stale = src_sha != entry.get("src_sha") or bool(entry.get("attention"))
     # Both at once is its own state, and it is the one that lied: returning
     # EDITED here first meant the STALE branch below was never reached, so
     # `status` reported 0 stale -- and the nightly scan "all current" -- for
@@ -1139,6 +1149,10 @@ class Translator:
     def __init__(self, site, rig):
         self.site = site
         self.rig = rig
+        # per document (reset by translate_document_checked):
+        self.number_losses = []   # [{"src": English part, "lost": [...], "kept_previous": bool}]
+        self.new_parts = []       # [(English part, its fresh translation)]
+        self.new_fields = []      # [(English field text, its fresh translation)]
 
     # ---- prompts
     # Terms the recovery ladder has taken away from this page's prompts: a
@@ -1189,7 +1203,17 @@ class Translator:
               "keys. No markdown fences, no commentary.")
         return p
 
-    def body_prompt(self, lang, source_text):
+    @staticmethod
+    def _numbers_rule(numbers):
+        """One sentence naming the exact numbers a segment must carry (the
+        repair rung of the number check), or ""."""
+        if not numbers:
+            return ""
+        return ("Every number of the source must appear in the translation with "
+                "the same value, and no unit may be converted. The numbers are: "
+                + ", ".join(list(numbers)[:40]) + ".")
+
+    def body_prompt(self, lang, source_text, numbers=None):
         s = self.site
         name = s.lang_name(lang)
         if s.prompt_template == "hunyuan-mt":
@@ -1200,6 +1224,8 @@ class Translator:
             terms = self._terms_for(source_text)
             if terms:
                 p += f" Keep these terms in English: {terms}."
+            if numbers:
+                p += " " + self._numbers_rule(numbers)
             if self._style(lang):
                 p += f" {self._style(lang)}"
             return p
@@ -1236,10 +1262,12 @@ class Translator:
             f"8. Use natural {name} typography.")
         if self._style(lang):
             p += f"\n9. Language conventions: {self._style(lang)}"
+        if numbers:
+            p += "\n10. " + self._numbers_rule(numbers)
         return p
 
     # ---- frontmatter
-    def _mt_text(self, text, lang):
+    def _mt_text(self, text, lang, numbers=None):
         """Plain-text translation of one string via a pure-MT prompt (no JSON
         round-trip — MT specialists emit unescaped CJK quotes inside JSON)."""
         s = self.site
@@ -1249,6 +1277,8 @@ class Translator:
         if terms:
             prompt += (f" Keep these terms exactly as written: {terms}. "
                        "Keep code fragments, file paths and commands as-is.")
+        if numbers:
+            prompt += " " + self._numbers_rule(numbers)
         if self._style(lang):
             prompt += f" {self._style(lang)}"
         prompt += "\n\n" + text
@@ -1264,6 +1294,26 @@ class Translator:
         return out
 
     def _fm_field_text(self, value, lang):
+        """One frontmatter field as plain text, numbers checked: a translation
+        that lost a number gets one more request that names the numbers; the
+        better of the two is returned and a remaining loss is recorded in
+        number_losses (the caller decides what the page does about it)."""
+        out = self._fm_field_once(value, lang)
+        lost = number_deltas(value, out, lang)
+        if lost:
+            need = [shown for shown, _ in number_requirements(value)]
+            again = self._fm_field_once(value, lang, numbers=need)
+            lost2 = number_deltas(value, again, lang)
+            if len(lost2) < len(lost):
+                out, lost = again, lost2
+        if lost:
+            self.number_losses.append({"src": value, "lost": lost, "field": True,
+                                       "kept_previous": False})
+        else:
+            self.new_fields.append((value, out))
+        return out
+
+    def _fm_field_once(self, value, lang, numbers=None):
         """One frontmatter field as plain text -- no JSON anywhere.
 
         The hunyuan-mt path has always translated frontmatter this way; the
@@ -1273,8 +1323,12 @@ class Translator:
         the recovery path that cannot fail that way."""
         s = self.site
         if s.prompt_template == "hunyuan-mt":
-            return self._mt_text(value, lang)
-        prompt = self.text_prompt(lang, value) + "\n\n" + value
+            return self._mt_text(value, lang, numbers) if numbers \
+                else self._mt_text(value, lang)
+        prompt = self.text_prompt(lang, value)
+        if numbers:
+            prompt += "\n" + self._numbers_rule(numbers)
+        prompt += "\n\n" + value
         data = self.rig.chat([{"role": "user", "content": prompt}],
                               s.max_tokens_fm, s.temperature)
         choice = data["choices"][0]
@@ -1287,7 +1341,7 @@ class Translator:
             raise RuntimeError("empty frontmatter field translation")
         return out
 
-    def _fm_fieldwise(self, orig, keys, lang):
+    def _fm_fieldwise(self, orig, keys, lang, prev=None):
         """Frontmatter translated one field (one list item) at a time.
 
         Item counts hold by construction, and no reply can be malformed.
@@ -1295,22 +1349,40 @@ class Translator:
         `keys`; they are merged through untouched."""
         translated = {}
         for k in keys:
-            v = orig[k]
-            if isinstance(v, str) and v.strip():
-                translated[k] = self._fm_field_text(v, lang)
-            elif isinstance(v, list):
-                translated[k] = [self._fm_field_text(x, lang)
-                                 if isinstance(x, str) and x.strip() else x
-                                 for x in v]
+            translated[k] = self._field_value(k, orig[k], lang, prev)
         merged = dict(orig)
         merged.update(translated)
         return yaml.safe_dump(merged, allow_unicode=True, sort_keys=False,
                               default_flow_style=False).strip()
 
-    def translate_frontmatter(self, fm_text, lang, keep=None):
+    def _field_value(self, key, v, lang, prev=None):
+        """One field (a string or a list of strings) translated item by item.
+        When a number is still missing after the corrective request and the
+        sibling has a previous value for the field (`prev`), that value stays."""
+        n0 = len(self.number_losses)
+        if isinstance(v, str) and v.strip():
+            out = self._fm_field_text(v, lang)
+        elif isinstance(v, list):
+            out = [self._fm_field_text(x, lang) if isinstance(x, str) and x.strip() else x
+                   for x in v]
+        else:
+            return v
+        if len(self.number_losses) > n0:
+            lost = [d for e in self.number_losses[n0:] for d in e["lost"]]
+            del self.number_losses[n0:]
+            keep_old = bool(prev) and key in prev
+            self.number_losses.append({"src": _field_text(v), "lost": lost, "field": key,
+                                       "kept_previous": keep_old})
+            if keep_old:
+                return prev[key]
+        return out
+
+    def translate_frontmatter(self, fm_text, lang, keep=None, prev=None):
         """`keep`: {field: translated value} reused as-is (their English is
         unchanged since that translation); only the other fields are sent.
-        Fields that are not translated are always the English page's."""
+        Fields that are not translated are always the English page's.
+        `prev`: {field: the sibling's current value}, kept when the new
+        translation of that field still loses a number (see _field_value)."""
         s = self.site
         en = yaml.safe_load(fm_text)
         if not isinstance(en, dict):
@@ -1326,7 +1398,7 @@ class Translator:
                                   default_flow_style=False).strip()
         if s.prompt_template == "hunyuan-mt":
             # field-by-field plain text: item counts hold by construction
-            return self._fm_fieldwise(orig, keys, lang)
+            return self._fm_fieldwise(orig, keys, lang, prev)
         sys_prompt = self.fm_prompt(keys, lang, fm_text)
         messages = [{"role": "system", "content": sys_prompt},
                     {"role": "user", "content": fm_text}]
@@ -1374,7 +1446,7 @@ class Translator:
                 # cannot emit malformed JSON and still holds every item count.
                 print(f"WARN frontmatter JSON unusable ({e2}); recovering "
                       f"field-by-field", file=sys.stderr)
-                return self._fm_fieldwise(orig, keys, lang)
+                return self._fm_fieldwise(orig, keys, lang, prev)
         missing = [k for k in keys if k not in translated]
         if missing:
             raise RuntimeError(f"frontmatter JSON missing keys: {missing}")
@@ -1384,6 +1456,13 @@ class Translator:
                 raise RuntimeError(
                     f"frontmatter field '{k}' item count changed "
                     f"({len(orig.get(k) or [])} -> {len(translated.get(k) or [])})")
+        for k in keys:
+            # a field of the JSON reply that lost a number is redone alone, by
+            # the plain-text path that names the numbers
+            if number_deltas(_field_text(orig[k]), _field_text(translated[k]), lang):
+                translated[k] = self._field_value(k, orig[k], lang, prev)
+            else:
+                self.new_fields.append((_field_text(orig[k]), _field_text(translated[k])))
         merged = dict(orig)
         merged.update({k: translated[k] for k in keys})
         return yaml.safe_dump(merged, allow_unicode=True, sort_keys=False,
@@ -1490,7 +1569,7 @@ class Translator:
                     out.append("\n\n".join(cur))
         return [c.strip() for c in out if c.strip()]
 
-    def translate_chunk(self, chunk, lang, _depth=0):
+    def translate_chunk(self, chunk, lang, _depth=0, _numbers=False):
         """Translate one body chunk under the FULL structural contract.
 
         The contract used to cover only <a href> and src= counts, while the
@@ -1508,22 +1587,34 @@ class Translator:
         s = self.site
         budget = s.max_tokens_body
         masked, spans = mask_code_spans(chunk)
-        messages = [{"role": "system", "content": self.body_prompt(lang, chunk)},
+        need = [shown for shown, _ in number_requirements(chunk)]
+
+        def request(named):
+            system = (self.body_prompt(lang, chunk, need) if named and need
+                      else self.body_prompt(lang, chunk))
+            return [{"role": "system", "content": system},
                     {"role": "user", "content": masked}]
+
+        messages = request(_numbers)
         deltas = []
-        # A structurally faithful sample that lost a number gets ONE corrective
-        # retry; if that does not bring it back, the first faithful sample is
-        # kept (number_deltas never fails a chunk -- see its comment).
-        numbers_best = None
+        # Numbers. A structurally faithful sample that lost a number is not
+        # accepted: (1) one FRESH request that names the exact numbers the
+        # segment must carry; (2) if that still loses some, the segment is
+        # translated by its parts, each with its numbers named (a short
+        # segment keeps its numbers far better than a long one). The best
+        # sample is returned either way; a loss that survives both rungs is
+        # recorded in number_losses and the caller decides what the page
+        # does about it (see translate_body / _fresh_part).
+        best = None               # (text, lost) of the best faithful sample
+        named = bool(_numbers)
         for attempt in range(3):
             # First pass at the configured temperature (Hunyuan-MT's card asks
             # for 0.7, and that is what makes the prose read naturally). A retry
-            # only ever happens because the output was structurally UNfaithful,
-            # and at that point fidelity beats fluency: sampling down makes the
-            # model far more literal, which is exactly the failure being fixed.
-            # Re-sending an identical request at an identical temperature is
-            # just asking the same dice to land differently.
-            temp = s.temperature if attempt == 0 else min(s.temperature, 0.2)
+            # only ever happens because the output was UNfaithful, and at that
+            # point fidelity beats fluency: sampling down makes the model far
+            # more literal, which is exactly the failure being fixed.
+            temp = s.temperature if attempt == 0 and not _numbers \
+                else min(s.temperature, 0.2)
             data = self.rig.chat(messages, budget, temp)
             choice = data["choices"][0]
             text = choice["message"]["content"].strip()
@@ -1536,25 +1627,23 @@ class Translator:
                      "WHOLE chunk, complete."}]
                 continue
             text = restore_code_spans(text, spans)
+            # link/image targets are copied back from the English chunk here,
+            # on the model's own output only: text kept from the sibling never
+            # passes through this (see restore_link_targets)
+            text = restore_link_targets(chunk, text)
             deltas = structure_deltas(chunk, text)
+            if not deltas and mostly_english(chunk, text):
+                deltas = [("English left untranslated", 0, 1)]
             if not deltas:
                 lost = number_deltas(chunk, text, lang)
                 if not lost:
                     return text
-                if numbers_best is not None:
-                    # the corrective sample still lost some: keep whichever
-                    # of the two lost fewer (the first on a tie)
-                    return text if len(lost) < numbers_best[1] else numbers_best[0]
-                numbers_best = (text, len(lost))
-                temp_note = ", ".join(lost[:8])
-                messages = messages + [
-                    {"role": "assistant", "content": text},
-                    {"role": "user", "content":
-                     f"ERROR: your output lost these numbers: {temp_note}. "
-                     "Re-translate the WHOLE chunk from scratch and keep every "
-                     "number exactly as in the source (local digit grouping and "
-                     "decimal marks are fine). Keep all markup and placeholders "
-                     "unchanged."}]
+                if best is None or len(lost) < len(best[1]):
+                    best = (text, lost)
+                if named:
+                    break
+                named = True
+                messages = request(True)
                 continue
             if attempt < 2:
                 budget = s.max_tokens_body_retry
@@ -1571,8 +1660,27 @@ class Translator:
                      "placeholder."}]
                 continue
             break
-        if numbers_best is not None:
-            return numbers_best[0]
+        if best is not None:
+            if _depth < 2:
+                parts, joiner = subdivide_block(masked)
+                if parts:
+                    try:
+                        joined = joiner.join(
+                            self.translate_chunk(restore_code_spans(part, spans),
+                                                 lang, _depth + 1, True)
+                            for part in parts)
+                    except RigLeased:
+                        raise
+                    except RuntimeError:
+                        joined = None     # a part would not come back faithful
+                    if joined is not None and not structure_deltas(chunk, joined):
+                        lost = number_deltas(chunk, joined, lang)
+                        if len(lost) < len(best[1]):
+                            best = (joined, lost)
+            if best[1] and _depth == 0:
+                self.number_losses.append({"src": chunk, "lost": best[1],
+                                           "kept_previous": False})
+            return best[0]
         # Retries exhausted at this granularity. A pure-MT model has no real
         # instruction surface -- a corrective conversation is close to a no-op
         # for it -- but it IS reliably more faithful on a short segment: what it
@@ -1588,7 +1696,7 @@ class Translator:
             if parts:
                 return joiner.join(
                     self.translate_chunk(restore_code_spans(part, spans),
-                                         lang, _depth + 1)
+                                         lang, _depth + 1, _numbers)
                     for part in parts)
         if deltas:
             raise RuntimeError(
@@ -1596,17 +1704,22 @@ class Translator:
                 + "; ".join(f"{name} {a}->{b}" for name, a, b in deltas) + ")")
         raise RuntimeError("body chunk still truncated after retries")
 
-    def translate_body(self, body, lang, sections=None, blocks=None):
+    def translate_body(self, body, lang, sections=None, blocks=None, prev=None,
+                       named=False):
         """`sections` / `blocks`: {English sha: translated text} kept as-is
         (see reuse_plan); everything else is translated. A changed section
         with kept blocks is translated block by block (only the changed
         blocks go to the model); one with none is translated whole, as
-        before. Without either the result is exactly the whole-body
-        translation it always was: split_chunks() cuts at the same <h2>
-        lines first."""
+        before. `prev`: {English sha: the sibling's previous text for that
+        part}, put back when the new translation still loses a number.
+        `named` (a repair): the numbers are named in the first request already.
+        Without any of them the result is exactly the whole-body translation
+        it always was: split_chunks() cuts at the same <h2> lines first."""
         sections = sections or {}
         blocks = blocks or {}
-        if not sections and not blocks:
+        prev = prev or {}
+        self._name_numbers = bool(named)
+        if not sections and not blocks and not prev:
             parts = [self.translate_chunk(c, lang) for c in self.split_chunks(body)]
             return "\n\n".join(p for p in parts if p)
         parts = []
@@ -1616,42 +1729,66 @@ class Translator:
                 parts.append(kept)
                 continue
             tb = text_blocks(sec)
-            if any(section_sha(b) in blocks for b in tb):
+            if any(section_sha(b) in blocks or section_sha(b) in prev for b in tb):
                 for b in tb:
                     k = blocks.get(section_sha(b))
-                    if k is not None:
-                        parts.append(k)
-                    else:
-                        parts += [self.translate_chunk(c, lang)
-                                  for c in self.split_chunks(b)]
+                    parts.append(k if k is not None else self._fresh_part(b, lang, prev))
             else:
-                parts += [self.translate_chunk(c, lang) for c in self.split_chunks(sec)]
+                parts.append(self._fresh_part(sec, lang, prev))
         return "\n\n".join(p for p in parts if p)
+
+    def _fresh_part(self, part, lang, prev):
+        """Translate one English part (a section or a block) of a page that
+        keeps the rest of its sibling. If a number is still missing after the
+        repair rungs and the sibling had a text for this part, that previous
+        text stays (and the loss is recorded as kept_previous): an older but
+        complete paragraph beats a new one with a fact missing."""
+        n0 = len(self.number_losses)
+        named = bool(getattr(self, "_name_numbers", False))
+        out = "\n\n".join(p for p in (self.translate_chunk(c, lang, 0, named)
+                                      for c in self.split_chunks(part)) if p)
+        old = prev.get(section_sha(part))
+        if len(self.number_losses) > n0:
+            lost = [d for e in self.number_losses[n0:] for d in e["lost"]]
+            del self.number_losses[n0:]
+            self.number_losses.append({"src": part, "lost": lost,
+                                       "kept_previous": old is not None})
+            if old is not None:
+                return old
+        self.new_parts.append((part, out))
+        return out
 
     # ---- whole documents
     def translate_document_checked(self, source_text, lang, reuse=None):
         """-> (out_text, problems). Same work as translate_document() but it
         hands the caller the verification verdict instead of raising, so a
         recovery ladder can inspect WHY a page failed. `reuse` (reuse_plan())
-        keeps the sections and fields whose English did not change."""
+        keeps the sections and fields whose English did not change; then only
+        what this call translated is verified (verify_new_parts)."""
         reuse = reuse or {}
+        self.number_losses, self.new_parts, self.new_fields = [], [], []
         fm_text, body = split_frontmatter(source_text)
-        # Copy the source's link/image targets back BEFORE the /<lang>/ rewrite:
-        # the model can mangle a URL in a way no count can see.
         # (the reuse arguments are passed only when there is something to
         # reuse, so a stand-in for either method need not know about them)
         sections, fields = reuse.get("sections"), reuse.get("fields")
-        blocks = reuse.get("blocks")
-        body_out = restore_link_targets(
-            body, self.translate_body(body, lang, sections, blocks)
-            if (sections or blocks) else self.translate_body(body, lang))
+        blocks, prev = reuse.get("blocks"), reuse.get("prev")
+        prev_fields = reuse.get("prev_fields")
+        partial = bool(sections or blocks or prev)
+        body_out = (self.translate_body(body, lang, sections, blocks, prev,
+                                        bool(reuse.get("repair")))
+                    if partial
+                    else restore_link_targets(body, self.translate_body(body, lang)))
         if fm_text is None:
             out = body_out
         else:
-            fm_out = (self.translate_frontmatter(fm_text, lang, fields) if fields
+            fm_out = (self.translate_frontmatter(fm_text, lang, fields, prev_fields)
+                      if (fields or prev_fields)
                       else self.translate_frontmatter(fm_text, lang))
             out = "---\n" + fm_out + "\n---\n\n" + body_out + "\n"
         out = rewrite_internal_links(out, lang, self.site)
+        if partial:
+            return out, verify_new_parts(self.new_parts, self.new_fields,
+                                         source_text, lang, self.site)
         return out, verify_structure(source_text, out, lang, self.site)
 
     def translate_document(self, source_text, lang):
@@ -1832,13 +1969,20 @@ def attr_targets(text):
 
 
 def restore_link_targets(src, out):
-    """Paste every href/src value from the source onto the output, in order.
+    """Paste the href/src values of the source onto the model's output when
+    the model MANGLED one (same count, a different set of targets), pairing by
+    position. Output that carries every target intact is returned untouched,
+    reordered links included: a translation may legitimately move two links
+    past each other (verb-final languages do), and pairing by position would
+    then put each URL under the other link's text.
 
-    A count mismatch returns the output untouched: that is the count gate's
-    case, and pairing the wrong target with the wrong attribute would hide it.
+    A count mismatch returns the output untouched too: that is the count
+    gate's case, and pairing the wrong target with the wrong attribute would
+    hide it. Called on fresh model output only, never on text kept from a
+    sibling (a hand translation may point a link at a localised page).
     """
-    want = attr_targets(src)
-    if len(want) != len(attr_targets(out)):
+    want, got = attr_targets(src), attr_targets(out)
+    if len(want) != len(got) or sorted(want) == sorted(got):
         return out
     i = -1
 
@@ -1851,20 +1995,26 @@ def restore_link_targets(src, out):
 
 
 def link_target_problems(src_body, out_body, lang, site):
-    """Source targets the output did not keep verbatim (a /<lang>/ prefix on an
-    internal link is the one sanctioned difference)."""
+    """Source targets the output does not carry (a /<lang>/ prefix on an
+    internal link is the one sanctioned difference; the ORDER of the links is
+    not compared, see restore_link_targets)."""
     want, got = attr_targets(src_body), attr_targets(out_body)
     if len(want) != len(got):
         return []                    # the count check reports this case
     dirs = link_dirs_pattern(site) if site.link_dirs else None
-    problems = []
-    for a, b in zip(want, got):
-        if a == b:
-            continue
-        if dirs and b == f"/{lang}{a}" and re.match(rf"^/(?:{dirs})/", a):
-            continue
-        problems.append(f"link target changed: {a} -> {b}")
-    return problems[:5]
+    pre = f"/{lang}"
+    if dirs:
+        got = [b[len(pre):] if b.startswith(pre + "/")
+               and re.match(rf"^/(?:{dirs})/", b[len(pre):]) else b for b in got]
+    missing, extra = _multiset(want), _multiset(got)
+    for t in list(missing):
+        n = min(missing[t], extra.get(t, 0))
+        missing[t] -= n
+        if t in extra:
+            extra[t] -= n
+    lost = [t for t, n in missing.items() for _ in range(n)]
+    new = [t for t, n in extra.items() for _ in range(n)]
+    return [f"link target changed: {a} -> {b}" for a, b in zip(lost, new)][:5]
 
 
 def _translation_exists(site, link_dir, slug, lang):
@@ -1930,74 +2080,207 @@ def glossary_deltas(src, out, site):
 # A number is a fact, and on a benchmark site it is THE fact: "21.7 at $0.32"
 # must read 21.7 and 0.32 in every language. Nothing counted them until
 # 2026-11-26; a read of the corpus that night found siblings that had dropped
-# "51 explicit requests", turned "93 of 100" into "93% accuracy" and converted
-# "96 °F" into "35 °C" -- every structure check still green.
+# "51 explicit requests", turned "93 of 100" into "93% accuracy", changed
+# "4,181 lines" to "4.188" and converted "96 °F" into "35 °C" -- every
+# structure check still green.
 #
-# The check compares the multiset of digit groups (two digits or more) in the
-# PROSE of source and output. Local formats must not read as losses, so both
-# sides are normalised the same way: Arabic-Indic and full-width digits become
-# ASCII, a thousands separator before exactly three digits is dropped
-# (1,915 = 1.915 = 1 915 = 1915), and every other separator splits groups
-# (21.7 and 21,7 are both {21, 7}; 2026-10-09 and 09.10.2026 are both
-# {2026, 10, 9}; an ISO date's month is skipped, see below). Single digits are ignored (CJK and others legitimately write
-# small numbers as words). Code, URLs, tag attributes and entities' digits are
-# not prose and are stripped first. CJK "120B" written as "1200億" (10^8) is
-# accepted. A loss is a retry trigger for the chunk and a WARN for the page --
-# never a failure: a page held back for one number would leave the visitor on
-# a stale page with many wrong numbers.
-_NUM_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹０１２３４５６７８９",
-                            "012345678901234567890123456789")
-_NUM_THOUSANDS_RE = re.compile(
-    r"(?<![\d.,])(\d{1,3})((?:[,.'   ٬ ]\d{3})+)(?![\d])"
-    r"(?![.,]\d)")
-_NUM_CJK_E8_RE = re.compile(r"(\d+)\s*[億亿억]")
+# The check asks one question per number of the English PROSE: does the
+# translation carry the same VALUE somewhere? Values, not digit strings, so a
+# local way of writing a number is never a loss:
+#   * Arabic-Indic and full-width digits are read as ASCII digits;
+#   * 1,915 = 1.915 = 1 915 = 1915 (a separator before exactly three digits);
+#   * 21.7 = 21,7 and 0.60 = 0,6 (a decimal is one value, so a score such as
+#     5.9 is checked although each of its digits alone would be ignored);
+#   * 128k = 128,000 = 12万8千, 49.8M = 49,8 Mio. = 4980万, 120B = 1200億;
+#   * an ISO date's month may become a word ("2026-11-26" -> "26 ноября 2026"),
+#     11pm may become 23.
+# Not required: a bare single digit (small counts are legitimately written as
+# words), digits glued to a name (i18n, K3, v0.1.0), and anything in code, URLs
+# or tag attributes. A number that occurs twice in the English and once in the
+# translation is not a loss ("93/93 checks" -> "all 93 checks"). A unit must
+# not be converted: "96 °F" needs 96 in the output, and a page whose English
+# says Fahrenheit must still say Fahrenheit.
+_NUM_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹０１２３４５６７８９٫٬",
+                            "012345678901234567890123456789.,")
 _NUM_STRIP_RES = (
-    re.compile(r"<pre><code.*?</code></pre>", re.S),
+    re.compile(r"<pre[\s>].*?</pre>", re.S),
     re.compile(r"<code[^>]*>.*?</code>", re.S),
     re.compile(r"<(script|style)\b.*?</\1>", re.S | re.I),
     re.compile(r"\]\([^)]*\)"),                  # markdown link targets
     re.compile(r"<[^>]*>"),                      # tags and their attributes
     re.compile(r"(?:https?://|www\.)\S+"),
     re.compile(r"&#x?[0-9a-fA-F]+;"),            # numeric entities
+    re.compile(r"(?<![\d/])24/7(?![\d/])"),       # an idiom, not a quantity
 )
+_NUM_NBSP_RE = re.compile(r"&nbsp;|&thinsp;|&#160;|&#8239;|&#8201;|&#x(?:a0|202f|2009);", re.I)
+_NUM_SEP = " ; "
 
 
 def _number_prose(text):
-    text = MD_FENCE_RE.sub(" ", text)
-    text = MD_INLINE_CODE_RE.sub(" ", text)
+    text = _NUM_NBSP_RE.sub(" ", text)
+    text = MD_FENCE_RE.sub(_NUM_SEP, text)
+    text = MD_INLINE_CODE_RE.sub(_NUM_SEP, text)
     for rx in _NUM_STRIP_RES:
-        text = rx.sub(" ", text)
+        text = rx.sub(_NUM_SEP, text)
     return text.translate(_NUM_DIGITS)
 
 
-# An ISO date's month is very often written as a word in the translation
-# ("2026-11-26" -> "26 ноября 2026"): only its year and day are compared.
+# An ISO date's month is very often written as a word in the translation:
+# only its year and day are compared.
 _NUM_ISO_DATE_RE = re.compile(r"(?<!\d)(\d{4})-(\d{2})-(\d{2})(?!\d)")
+_NUM_TOKEN_RE = re.compile(r"\d+(?:[.,]\d+)*")
+_NUM_SPACED_RE = re.compile(r"(?<![\d.,])\d{1,3}(?:[    '’]\d{3})+(?!\d)")
+_NUM_AMPM_RE = re.compile(r"\s?([ap])\.?m\b\.?", re.I)
+# Magnitude after a number. The ENGLISH side is read strictly (128k, 16.3M,
+# 120B, 2 million); the translation side loosely, every language of the table
+# at once and with any ending ("120 milyarlık", "5,8 bine", "70-Milliarden-"):
+# an expanded value is only ever ADDED to what the translation is taken to say.
+_NUM_SUFFIX = {"k": 3, "K": 3, "M": 6, "B": 9}                 # glued: 128k, 16.3M, 120B
+_NUM_EN_WORD_RE = re.compile(
+    r"[ \u00a0-]?(?:(?P<e3>thousand)|(?P<e6>million)|(?P<e9>billion|bn))(?![A-Za-z])", re.I)
+_NUM_WORDS = {
+    3: "thousand|tsd|tausend|mille|mil|тыс|ألف|الف|آلاف|ribu|nghìn|ngàn|bin|千|천",   # тыс = тысяч too
+    4: "万|萬|만",
+    6: "milli?on|mio|mill?ón|milhão|milhões|млн|миллион|مليون|ملايين|juta|triệu|milyon",
+    8: "億|亿|억",
+    9: "billion|bn|mrd|milliard|mil millones|mil milhões|bilhão|bilhões|млрд|миллиард|مليار|"
+       "بليون|miliar|tỷ|tỉ|milyar",
+}
+_NUM_WORD_RE = re.compile(
+    r"[ \u00a0\u202f-]?(?:" + "|".join(
+        f"(?P<e{e}>{alts})" for e, alts in sorted(_NUM_WORDS.items(), reverse=True))
+    + r")", re.I)
+_NUM_CJK_RE = re.compile(r"((?:\d+(?:\.\d+)?\s?[億亿억万萬만千천]\s?)+)(\d{1,4})?")
+_NUM_CJK_UNIT = {"千": 3, "천": 3, "万": 4, "萬": 4, "만": 4, "億": 8, "亿": 8, "억": 8}
+_NUM_TEMP = (
+    ("°F", re.compile(r"°\s?F(?![A-Za-z])|℉|fahrenheit|華氏|华氏|화씨|фаренгейт|فهرنهايت|فارنهايت|độ F(?![A-Za-z])", re.I)),
+    ("°C", re.compile(r"°\s?C(?![A-Za-z])|℃|celsius|摂氏|摄氏|攝氏|섭씨|цельси|مئوية|سيلزيوس|سلزيوس|"
+                      r"santigrat|độ C(?![A-Za-z])", re.I)),
+)
 
 
-def number_groups(text):
-    """{digit group: count} for the prose of `text` (see the block comment)."""
-    prose = _NUM_ISO_DATE_RE.sub(r"\1 \3", _number_prose(text))
-    prose = _NUM_THOUSANDS_RE.sub(
-        lambda m: m.group(1) + re.sub(r"\D", "", m.group(2)), prose)
-    groups = {}
-    for d in re.findall(r"\d+", prose):
-        d = d.lstrip("0") or "0"
-        if len(d) >= 2:
-            groups[d] = groups.get(d, 0) + 1
-    return groups
+def _canon(d):
+    """A Decimal as a plain string: 1915, 21.7, 0.6."""
+    s = format(d, "f")
+    if "." in s:
+        s = s.rstrip("0").rstrip(".")
+    return s or "0"
+
+
+def _num_values(tok, loose=False):
+    """The value(s) one digit run stands for: [Decimal]. More than one for a
+    dotted version or date (4.0.1, 09.10.2026): each part is its own value.
+    `loose` (the translation side): "1,543" is returned both as 1543 and as
+    1.543, because a decimal comma and a thousands comma look the same."""
+    from decimal import Decimal
+    parts = re.split(r"[.,]", tok)
+    seps = re.findall(r"[.,]", tok)
+    if len(parts) == 1:
+        return [Decimal(parts[0])]
+    head, tail = parts[0], parts[1:]
+    groups_ok = 1 <= len(head) <= 3 and not head.startswith("0")
+    if len(parts) == 2:
+        decimal = Decimal(head + "." + tail[0])               # 21.7 / 21,7 / 0.125
+        if groups_ok and len(tail[0]) == 3:                   # 1,915 / 1.915
+            return [Decimal(head + tail[0])] + ([decimal] if loose else [])
+        return [decimal]
+    if groups_ok and len(set(seps)) == 1 and all(len(p) == 3 for p in tail):
+        return [Decimal("".join(parts))]                      # 1,234,567
+    if (groups_ok and len(set(seps[:-1])) == 1 and seps[-1] != seps[0]
+            and all(len(p) == 3 for p in tail[:-1])):
+        return [Decimal("".join(parts[:-1]) + "." + parts[-1])]   # 1,234.56 / 1.234,56
+    return [Decimal(p) for p in parts]                        # 4.0.1, 09.10.2026
+
+
+def _num_scan(prose, loose=False):
+    """[(shown, values, glued_to_name, magnitude_exponent, pm, digits, ordinal)]
+    for every digit run of `prose`, in order. `loose`: read as a translation."""
+    out = []
+    for m in _NUM_TOKEN_RE.finditer(prose):
+        before = prose[m.start() - 1] if m.start() else " "
+        glued = before.isascii() and (before.isalpha() or before == "_")
+        rest = prose[m.end():m.end() + 24]
+        exp, shown = 0, m.group(0)
+        if loose or not glued:
+            if rest[:1] in _NUM_SUFFIX and not re.match(r"[A-Za-z0-9]", rest[1:2] or " "):
+                exp, shown = _NUM_SUFFIX[rest[0]], shown + rest[0]
+            else:
+                w = (_NUM_WORD_RE if loose else _NUM_EN_WORD_RE).match(rest)
+                if w:
+                    exp = next(int(k[1:]) for k, v in w.groupdict().items() if v)
+                    shown += w.group(0).rstrip()
+        pm = None
+        ap = None if exp else _NUM_AMPM_RE.match(rest)
+        if ap and "." not in m.group(0) and "," not in m.group(0):
+            pm = ap.group(1).lower()
+            shown += ap.group(0).rstrip()
+        ordinal = bool(re.match(r"(?:st|nd|rd|th)(?![A-Za-z])", rest))
+        out.append((shown, _num_values(m.group(0), loose), glued, exp, pm, m.group(0),
+                    ordinal))
+    return out
+
+
+def number_values(text):
+    """Every value the prose of a TRANSLATION can be read as saying (a set of
+    canonical strings): plain values, magnitude-expanded ones, digit groups
+    joined across a space, and CJK compounds (12万8千)."""
+    from decimal import Decimal
+    prose = _NUM_ISO_DATE_RE.sub(r"\1 ; \3", _number_prose(text))
+    have = set()
+    for _shown, values, _glued, exp, _pm, raw, _ord in _num_scan(prose, loose=True):
+        dotted = len(re.split(r"[.,]", raw)) > 2 and len(values) > 1
+        for v in values:
+            have.add(_canon(v))
+            if exp and not dotted:
+                have.add(_canon(v * (Decimal(10) ** exp)))
+    for m in _NUM_SPACED_RE.finditer(prose):
+        have.add(_canon(Decimal(re.sub(r"\D", "", m.group(0)))))
+    for m in _NUM_CJK_RE.finditer(prose):
+        total = Decimal(0)
+        for num, unit in re.findall(r"(\d+(?:\.\d+)?)([億亿억万萬만千천])", m.group(1)):
+            total += Decimal(num) * (Decimal(10) ** _NUM_CJK_UNIT[unit])
+        if m.group(2):
+            total += Decimal(m.group(2))
+        have.add(_canon(total))
+    return have
+
+
+def number_requirements(text):
+    """[(shown, {acceptable canonical values})] for the numbers of the ENGLISH
+    prose that its translation must carry, in order, one entry per value."""
+    from decimal import Decimal
+    prose = _NUM_ISO_DATE_RE.sub(r"\1 ; \3", _number_prose(text))
+    need, seen = [], set()
+    for shown, values, glued, exp, pm, raw, ordinal in _num_scan(prose):
+        if glued:
+            continue
+        whole = len(values) > 1 or not re.search(r"[.,]", raw)
+        if ordinal:
+            continue                          # "the 200th time", "a 48th": idiom
+        for v in values:
+            if whole and v == v.to_integral_value() and v < 10:
+                continue                      # 5, 1M, the parts of 4.0.1: may be a word
+            alts = {_canon(v * (Decimal(10) ** exp)) if exp and len(values) == 1
+                    else _canon(v)}
+            if pm and v == v.to_integral_value() and 1 <= v <= 12:
+                alts.add(str(int(v) % 12 + (12 if pm == "p" else 0)))
+            key = min(alts)
+            if key not in seen:
+                seen.add(key)
+                need.append((shown if len(values) == 1 else _canon(v), alts))
+    return need
 
 
 def number_deltas(src, out, lang):
-    """Sorted digit groups of `src` the translation `out` does not carry."""
-    want, got = number_groups(src), number_groups(out)
-    lost = {d: n - got.get(d, 0) for d, n in want.items() if got.get(d, 0) < n}
-    if lost and lang.split("-")[0] in ("ja", "zh", "ko"):
-        for m in _NUM_CJK_E8_RE.finditer(_number_prose(out).translate(_NUM_DIGITS)):
-            v = m.group(1).lstrip("0")
-            if v.endswith("0") and lost.get(v[:-1], 0) > 0:
-                lost[v[:-1]] -= 1
-    return sorted((d for d, n in lost.items() if n > 0), key=lambda d: (len(d), d))
+    """The numbers of the English `src` that the translation `out` does not
+    carry, as written in the English, in order (see the block comment)."""
+    have = number_values(out)
+    lost = [shown for shown, alts in number_requirements(src) if not (alts & have)]
+    sp, op = _number_prose(src), _number_prose(out)
+    for name, rx in _NUM_TEMP:
+        if rx.search(sp) and not rx.search(op):
+            lost.append(name)
+    return lost
 
 
 def _fm_prose(fm_text, site):
@@ -2020,9 +2303,17 @@ def _fm_prose(fm_text, site):
     return "\n".join(parts)
 
 
+def _field_text(value):
+    """A frontmatter field value (a string or a list of strings) as prose."""
+    if isinstance(value, list):
+        return "\n".join(x for x in value if isinstance(x, str))
+    return value if isinstance(value, str) else ""
+
+
 def number_problems(src_text, out_text, lang, site):
     """Numbers of a whole page (body + translated frontmatter fields) that its
-    translation lost. Advisory: reported, never a reason to reject the page."""
+    translation does not carry ANYWHERE. The coarse page-level view; the run
+    and `repair` judge block by block (number_repair_plan)."""
     sfm, sbody = split_frontmatter(src_text)
     ofm, obody = split_frontmatter(out_text)
     return number_deltas(sbody + "\n" + _fm_prose(sfm, site),
@@ -2126,67 +2417,171 @@ def strip_lang_prefix(text, lang, site):
                   r'href="/\1', text)
 
 
+def _replaced_pairs(old_shas, new_shas):
+    """[(old index, new index)] for the entries a one-for-one edit replaced:
+    a run of n old entries that became n new ones between unchanged
+    neighbours. Inserted and deleted entries have no partner."""
+    import difflib
+    pairs = []
+    sm = difflib.SequenceMatcher(a=old_shas, b=new_shas, autojunk=False)
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "replace" and i2 - i1 == j2 - j1:
+            pairs += list(zip(range(i1, i2), range(j1, j2)))
+    return pairs
+
+
 def reuse_plan(site, entry, source_text, sibling_text, lang):
     """-> (reuse, reason). reuse = {"sections": {en_sha: text}, "blocks":
-    {en_block_sha: text}, "fields": {key: value}, "total": n_sections,
-    "blocks_changed": n, "blocks_kept": n} holding the parts of the current
-    sibling whose English is unchanged since the sibling was made; blocks are
-    offered only inside sections that changed. (None, reason) when the entry
-    has no usable baseline."""
+    {en_block_sha: text}, "fields": {key: value}, "prev": {en_sha: text},
+    "prev_fields": {key: value}, "total": n_sections, "blocks_changed": n,
+    "blocks_kept": n}.
+
+    sections / blocks / fields: the parts of the current sibling whose English
+    is unchanged since the sibling was made. They are kept exactly as they
+    are, hand corrections and hand-made markup included: their English did
+    not change, so nothing about them is this run's to redo. Blocks are
+    offered only inside sections that changed.
+
+    prev / prev_fields: the sibling's current text for a part whose English
+    DID change (matched one for one, see _replaced_pairs). It is re-translated;
+    the old text is only put back if the new translation loses a number.
+
+    (None, reason) when the entry has no usable baseline."""
     ref = (entry or {}).get("src_sections")
     if not isinstance(ref, list) or not ref:
         return None, "no section baseline"
     sfm, sbody = split_frontmatter(sibling_text)
-    sib = h2_sections(sbody)
+    sib = [strip_lang_prefix(t, lang, site) for t in h2_sections(sbody)]
     if len(sib) != len(ref):
         return None, (f"sibling has {len(sib)} section(s), its baseline "
                       f"{len(ref)}")
     by_sha = {}
     for sha, text in zip(ref, sib):
-        by_sha.setdefault(sha, strip_lang_prefix(text, lang, site))
+        by_sha.setdefault(sha, text)
     efm_text, ebody = split_frontmatter(source_text)
     en = h2_sections(ebody)
-    sections = {}
-    for text in en:
-        sha = section_sha(text)
-        cand = by_sha.get(sha)
-        # A kept section must still carry the English section's markup: a
-        # hand edit that lost a link or a code span is re-translated instead.
-        if cand is not None and not structure_deltas(text, cand):
-            sections[sha] = cand
-    pool = {}
+    en_shas = [section_sha(t) for t in en]
+    sections = {sha: by_sha[sha] for sha in en_shas if sha in by_sha}
     ref_blocks = entry.get("src_blocks")
-    if isinstance(ref_blocks, list) and len(ref_blocks) == len(ref):
-        for shas, text in zip(ref_blocks, sib):
-            if not isinstance(shas, list):
-                continue
-            tb = text_blocks(strip_lang_prefix(text, lang, site))
-            if len(tb) == len(shas):
-                for bsha, btext in zip(shas, tb):
-                    pool.setdefault(bsha, btext)
-    blocks, changed = {}, 0
+    if not (isinstance(ref_blocks, list) and len(ref_blocks) == len(ref)):
+        ref_blocks = [None] * len(ref)
+    sib_blocks = []           # per old section: its blocks, or None (not aligned)
+    pool = {}
+    for shas, text in zip(ref_blocks, sib):
+        tb = text_blocks(text) if isinstance(shas, list) else None
+        if tb is None or len(tb) != len(shas):
+            sib_blocks.append(None)
+            continue
+        sib_blocks.append(tb)
+        for bsha, btext in zip(shas, tb):
+            pool.setdefault(bsha, btext)
+    blocks, prev, changed = {}, {}, 0
     for text in en:
         if section_sha(text) in sections:
             continue
         for b in text_blocks(text):
             changed += 1
-            cand = pool.get(section_sha(b))
-            if cand is not None and not structure_deltas(b, cand):
-                blocks[section_sha(b)] = cand
-    fields = {}
+            if section_sha(b) in pool:
+                blocks[section_sha(b)] = pool[section_sha(b)]
+    for i, j in _replaced_pairs(list(ref), en_shas):
+        if en_shas[j] in sections:
+            continue
+        prev.setdefault(en_shas[j], sib[i])
+        if sib_blocks[i] is None:
+            continue
+        new_b = [section_sha(b) for b in text_blocks(en[j])]
+        for bi, bj in _replaced_pairs(list(ref_blocks[i]), new_b):
+            if new_b[bj] not in blocks:
+                prev.setdefault(new_b[bj], sib_blocks[i][bi])
+    fields, prev_fields = {}, {}
     ref_fields = entry.get("src_fields") or {}
     efm, sfm_d = _fm_dict(efm_text), _fm_dict(sfm)
     for k in site.translate_fields:
-        if k in efm and k in sfm_d and ref_fields.get(k) == field_sha(efm[k]):
-            if isinstance(efm[k], list) and (not isinstance(sfm_d[k], list)
-                                             or len(sfm_d[k]) != len(efm[k])):
-                continue
+        if k not in efm or k not in sfm_d:
+            continue
+        if isinstance(efm[k], list) and (not isinstance(sfm_d[k], list)
+                                         or len(sfm_d[k]) != len(efm[k])):
+            continue
+        if ref_fields.get(k) == field_sha(efm[k]):
             fields[k] = sfm_d[k]
+        elif type(sfm_d[k]) is type(efm[k]):
+            prev_fields[k] = sfm_d[k]
     return {"sections": sections, "blocks": blocks, "fields": fields,
+            "prev": prev, "prev_fields": prev_fields,
             "total": len(en), "blocks_changed": changed,
             "blocks_kept": sum(1 for t in en if section_sha(t) not in sections
                                for b in text_blocks(t) if section_sha(b) in blocks)
             }, None
+
+
+def number_repair_plan(site, source_text, sibling_text, lang):
+    """-> (plan, reason) for a sibling that follows the CURRENT English but
+    does not carry all of its numbers. plan is a reuse_plan()-shaped dict that
+    keeps everything except the affected parts (a block; the whole section
+    when its blocks do not line up with the English; a frontmatter field),
+    whose current text is in `prev` / `prev_fields`, plus "lost": the numbers
+    in question and "parts": how many parts are affected. (None, None) when
+    nothing is missing; (None, reason) when the page cannot be cut the same
+    way as its English.
+
+    A number counts as missing from a block only when the sibling's whole
+    SECTION does not carry it either: a translation may move a sentence to
+    the neighbouring paragraph, and that is not a loss."""
+    efm_text, ebody = split_frontmatter(source_text)
+    sfm_text, sbody = split_frontmatter(sibling_text)
+    en = h2_sections(ebody)
+    sib = [strip_lang_prefix(t, lang, site) for t in h2_sections(sbody)]
+    efm, sfm_d = _fm_dict(efm_text), _fm_dict(sfm_text)
+    fields, prev_fields, lost_all, parts = {}, {}, [], 0
+    for k in site.translate_fields:
+        if k not in efm or k not in sfm_d or type(sfm_d[k]) is not type(efm[k]):
+            continue
+        if isinstance(efm[k], list) and len(sfm_d[k]) != len(efm[k]):
+            continue
+        fl = number_deltas(_field_text(efm[k]), _field_text(sfm_d[k]), lang)
+        if fl:
+            prev_fields[k] = sfm_d[k]
+            lost_all += fl
+            parts += 1
+        else:
+            fields[k] = sfm_d[k]
+    if len(en) != len(sib):
+        if number_deltas(ebody, sbody, lang) or prev_fields:
+            return None, (f"the page has {len(sib)} section(s), its English "
+                          f"{len(en)}")
+        return None, None
+    sections, blocks, prev = {}, {}, {}
+    for e, t in zip(en, sib):
+        sec_lost = number_deltas(e, t, lang)
+        if not sec_lost:
+            sections.setdefault(section_sha(e), t)
+            continue
+        eb, tb = text_blocks(e), text_blocks(t)
+        if len(eb) != len(tb):
+            prev[section_sha(e)] = t
+            lost_all += sec_lost
+            parts += 1
+            continue
+        for be, bt in zip(eb, tb):
+            bl = [d for d in number_deltas(be, bt, lang) if d in sec_lost]
+            if bl:
+                prev[section_sha(be)] = bt
+                lost_all += bl
+                parts += 1
+            else:
+                blocks.setdefault(section_sha(be), bt)
+    if not prev and not prev_fields:
+        return None, None
+    for sha in prev:                       # an affected part is never also "kept"
+        blocks.pop(sha, None)
+        sections.pop(sha, None)
+    changed = sum(1 for t in en if section_sha(t) not in sections for _ in text_blocks(t))
+    return {"sections": sections, "blocks": blocks, "fields": fields,
+            "prev": prev, "prev_fields": prev_fields, "total": len(en),
+            "blocks_changed": changed,
+            "blocks_kept": sum(1 for t in en if section_sha(t) not in sections
+                               for b in text_blocks(t) if section_sha(b) in blocks),
+            "lost": lost_all, "parts": parts}, None
 
 
 # Structural markers whose count must survive translation byte-for-byte.
@@ -2333,6 +2728,47 @@ def html_balance_deltas(src, out):
     return deltas
 
 
+# Block-level tags must come back one for one. The counts above only knew
+# headings, tables, figures, code and links, and the balance check compares
+# opens minus closes -- so a chunk returned with EVERY <p>, <ul> and <li>
+# stripped (0 - 0 = 0) passed all of it. Inline emphasis (<em>, <strong>) is
+# deliberately not counted: the model merges and drops it in one page in five
+# and that is not damage.
+BLOCK_TAGS_COUNTED = ("p", "ul", "ol", "li", "thead", "tbody", "tr", "td", "th",
+                      "blockquote", "div", "figcaption", "details", "summary",
+                      "dl", "dt", "dd", "h1", "h4", "h5", "h6")
+MD_HEADING_RE = re.compile(r"(?m)^#{1,6} ")
+
+# English function words that none of the target languages uses. A real
+# translation carries almost none of them (a quoted title, a prompt to copy);
+# an echo carries as many as its source.
+_EN_STOP_RE = re.compile(
+    r"\b(?:the|and|of|that|this|with|which|from|have|are|is|you|your|it|they|their|"
+    r"there|when|what|would|could|should|about|into|than|these|those|been|were|its|"
+    r"because|while|where)\b", re.I)
+ECHO_MIN_STOPWORDS = 10       # below this a segment is too short to judge
+ECHO_RATIO = 0.8              # share of the source's function words still there
+
+
+def mostly_english(src, out):
+    """True when `out` still reads as the English `src`: for the Latin-script
+    targets (es pt fr de ...) there is no script to test, and the id/vi/tr
+    evidence guard passes as soon as one word of the language shows up."""
+    a = len(_EN_STOP_RE.findall(_number_prose(src)))
+    if a < ECHO_MIN_STOPWORDS:
+        return False
+    return len(_EN_STOP_RE.findall(_number_prose(out))) >= ECHO_RATIO * a
+
+
+NSFW_RE = re.compile(r"nsfw", re.I)
+
+
+def nsfw_introduced(src, out):
+    """The site's content rule: a translation never says "NSFW" unless its
+    English does (an article says "the adult test")."""
+    return bool(NSFW_RE.search(out)) and not NSFW_RE.search(src)
+
+
 def structure_deltas(src, out):
     """[(name, expected, got)] for every marker whose count changed, HTML and
     Markdown both. Empty list == structurally faithful.
@@ -2345,6 +2781,17 @@ def structure_deltas(src, out):
         a, b = count(src, pat), count(out, pat)
         if a != b:
             deltas.append((name, a, b))
+    s_, o_ = _without_code(src), _without_code(out)
+    for t in BLOCK_TAGS_COUNTED:
+        a, b = count(s_, rf"<{t}[\s>]"), count(o_, rf"<{t}[\s>]")
+        if a != b:
+            deltas.append((f"<{t}> tags", a, b))
+    a, b = len(MD_HEADING_RE.findall(s_)), len(MD_HEADING_RE.findall(o_))
+    if a != b:
+        deltas.append(("markdown headings", a, b))
+    if nsfw_introduced(src, out):
+        deltas.append(("the word NSFW (not in the English)", 0,
+                       len(NSFW_RE.findall(out))))
     deltas += md_code_deltas(src, out)
     deltas += html_shape_deltas(src, out)
     deltas += html_balance_deltas(src, out)
@@ -2388,14 +2835,62 @@ def verify_structure(src, out, lang, site):
             if not _translation_exists(site, link_dir, slug, lang):
                 problems.append(
                     f"link /{lang}/-prefixed but no translation: /{lang}/{link_dir}/{slug}/")
+    if nsfw_introduced(src, out) and not nsfw_introduced(src_body, out_body):
+        problems.append("the word NSFW (not in the English): 0 -> "
+                        + str(len(NSFW_RE.findall(out))))     # in the frontmatter
     script_re = SCRIPT_CHECKS.get(lang)
     if script_re and not script_re.search(out):
         problems.append(f"output contains no {lang} script characters (echoed EN?)")
     elif echo_guard_failed(lang, len(re.findall(r"[A-Za-z]{3,}", src)), out):
         problems.append(f"output shows no sign of {lang} (echoed EN?)")
+    elif mostly_english(src_body, out_body):
+        problems.append("output is still mostly English (echoed EN?)")
     # size-ratio floor (from the proven wave-script gate)
     if len(out) < max(200, int(len(src) * 0.35)):
         problems.append(f"output suspiciously small ({len(out)} vs source {len(src)} chars)")
+    return problems
+
+
+def verify_new_parts(parts, fields, source_text, lang, site):
+    """verify_structure() for a page that kept part of its sibling: only what
+    this run translated is judged (`parts`: [(English, translation)] of the
+    body, `fields`: the same for frontmatter fields).
+
+    A kept part is the sibling's own text and its English did not change, so
+    a deviation in it (a hand translation that dropped a code span, added
+    emphasis or pointed a link at a localised page) is not this run's to
+    undo: judging the whole page by it would re-translate the hand text or
+    fail the page for good."""
+    src = "\n\n".join(a for a, _ in parts)
+    out = "\n\n".join(b for _, b in parts)
+    fresh = out + "\n" + "\n".join(b for _, b in fields)
+    problems = []
+    injected = []
+    for term in site.no_translate:
+        n = len(_term_re(term).findall(fresh))
+        if n and not _term_re(term).search(source_text):
+            injected.append(f"{term} (0 -> {n})")
+    if injected:
+        problems.append(GLOSSARY_PROBLEM_PREFIX + ", ".join(injected))
+    for name, a, b in structure_deltas(src, out):
+        problems.append(f"{name}: {a} -> {b}")
+    if md_fence_count(src) != md_fence_count(out):
+        problems.append(f"markdown fences: {md_fence_count(src)} -> {md_fence_count(out)}")
+    problems += link_target_problems(src, out, lang, site)
+    if nsfw_introduced(source_text, fresh):
+        problems.append("the word NSFW (not in the English): 0 -> "
+                        + str(len(NSFW_RE.findall(fresh))))
+    if mostly_english(src, out):
+        problems.append("output is still mostly English (echoed EN?)")
+    words = len(re.findall(r"[A-Za-z]{3,}", re.sub(r"<[^>]*>", " ", _without_code(src))))
+    if words >= 12:
+        script_re = SCRIPT_CHECKS.get(lang)
+        if script_re and not script_re.search(out):
+            problems.append(f"output contains no {lang} script characters (echoed EN?)")
+        elif echo_guard_failed(lang, words, out):
+            problems.append(f"output shows no sign of {lang} (echoed EN?)")
+        if len(out) < int(len(src) * 0.35):
+            problems.append(f"output suspiciously small ({len(out)} vs source {len(src)} chars)")
     return problems
 
 
@@ -2426,16 +2921,21 @@ def site_variant(site, **overrides):
     return v
 
 
-def _checked(tr, source_text, lang, reuse):
+def _checked(tr, source_text, lang, reuse, info=None):
     """translate_document_checked, passing `reuse` only when there is one (a
-    translator stand-in need not know about reuse)."""
+    translator stand-in need not know about reuse). `info["numbers"]` gets the
+    number losses of this attempt (see Translator.number_losses)."""
     if reuse:
-        return tr.translate_document_checked(source_text, lang, reuse=reuse)
-    return tr.translate_document_checked(source_text, lang)
+        res = tr.translate_document_checked(source_text, lang, reuse=reuse)
+    else:
+        res = tr.translate_document_checked(source_text, lang)
+    if info is not None:
+        info["numbers"] = list(getattr(tr, "number_losses", None) or [])
+    return res
 
 
 def translate_with_recovery(site, rig, source_text, lang, make_translator=None,
-                            log=None, reuse=None):
+                            log=None, reuse=None, info=None):
     """Translate one document, recovering by itself from a glossary bleed.
 
     -> (out_text, recovered_via) where recovered_via is None, "glossary-strip"
@@ -2481,7 +2981,7 @@ def translate_with_recovery(site, rig, source_text, lang, make_translator=None,
         say(f"recovering (fallback-model after structure failure): "
             f"{site.fallback_model} [{site.fallback_prompt_template}] — {reason}")
         try:
-            out2, problems2 = _checked(tr2, source_text, lang, reuse)
+            out2, problems2 = _checked(tr2, source_text, lang, reuse, info)
         except RuntimeError as exc:
             if not is_chunk_structure_error(exc):
                 raise
@@ -2493,7 +2993,7 @@ def translate_with_recovery(site, rig, source_text, lang, make_translator=None,
 
     tr = make_translator(site)
     try:
-        out, problems = _checked(tr, source_text, lang, reuse)
+        out, problems = _checked(tr, source_text, lang, reuse, info)
     except RuntimeError as exc:
         if not is_chunk_structure_error(exc):
             raise
@@ -2525,7 +3025,7 @@ def translate_with_recovery(site, rig, source_text, lang, make_translator=None,
             + " from this page's prompt, resampling at "
             f"temperature {variant.temperature}")
         try:
-            out, problems = _checked(tr, source_text, lang, reuse)
+            out, problems = _checked(tr, source_text, lang, reuse, info)
         except RuntimeError as exc:
             if not is_chunk_structure_error(exc):
                 raise
@@ -2544,7 +3044,7 @@ def translate_with_recovery(site, rig, source_text, lang, make_translator=None,
         say(f"recovering (fallback-model): {site.fallback_model} "
             f"[{site.fallback_prompt_template}]")
         try:
-            out, problems = _checked(tr, source_text, lang, reuse)
+            out, problems = _checked(tr, source_text, lang, reuse, info)
         except RuntimeError as exc:
             if not is_chunk_structure_error(exc):
                 raise
@@ -2770,7 +3270,10 @@ def catalog_state(site, spec, lang, force=False, follow=False):
         elif e and e.get("lock"):
             keep[ptr] = e
             if e.get("src") != string_sha(text):
-                if follow:
+                # follow_failed: this exact English already failed verification
+                # under `follow`; the hand text stays (reported) until the
+                # English changes again or a --force --files run retries it
+                if follow and (force or e.get("follow_failed") != string_sha(text)):
                     pending.append((ptr, text))
                 else:
                     locked_stale.append(ptr)
@@ -2784,7 +3287,7 @@ def catalog_state(site, spec, lang, force=False, follow=False):
              else "STALE" if pending else "CURRENT")
     return {"state": state, "total": len(strings), "pending": pending, "keep": keep,
             "locked_stale": locked_stale, "failed": failed, "order": order, "dirty": dirty,
-            "error": None}
+            "error": None, "have": have}
 
 
 def _catalog_selected(spec, files):
@@ -2863,6 +3366,8 @@ def string_problems(src, out, lang):
         problems.append(f"output too long ({len(out)} vs {len(src)})")
     if "tfspan" in out and "tfspan" not in src:
         problems.append("placeholder markup leaked")
+    if nsfw_introduced(src, out):
+        problems.append("the word NSFW is not in the English")
     words = re.findall(r"[A-Za-z]{3,}", PLACEHOLDER_RE.sub("", src))
     script_re = SCRIPT_CHECKS.get(lang)
     if script_re and len(words) >= 3 and not script_re.search(out):
@@ -2945,7 +3450,8 @@ def run_catalogs(site, rig, langs, files=None, force=False, workers=1,
             for ptr in st["locked_stale"]:
                 print(f"WARN [   CATALOG] {lang} {spec['source']} {ptr}: locked by hand "
                       "but the English changed (edit it, or remove `lock`)", file=sys.stderr)
-            book = {"spec": spec, "lang": lang, "order": st["order"], "entries": dict(st["keep"])}
+            book = {"spec": spec, "lang": lang, "order": st["order"],
+                    "entries": dict(st["keep"]), "have": st.get("have") or {}}
             books[(spec["source"], spec["out"], lang)] = book
             if st["dirty"] and not st["pending"]:
                 write_catalog_out(site, spec, lang, book["order"], book["entries"])
@@ -2980,9 +3486,13 @@ def run_catalogs(site, rig, langs, files=None, force=False, workers=1,
         except StringVerifyFailed as e:
             with lock:     # remembered: English stays, not re-sent until the English changes
                 res["fail"] += 1
-                prev = book["entries"].get(ptr) or {}
-                if not prev.get("lock"):      # a hand fix is never replaced by a failure
+                prev = book["entries"].get(ptr) or book["have"].get(ptr) or {}
+                if prev.get("lock"):          # a hand fix is never replaced by a failure
+                    book["entries"][ptr] = {**prev, "follow_failed": string_sha(text)}
+                else:
                     book["entries"][ptr] = {"src": string_sha(text), "failed": str(e)[:200]}
+                    if prev.get("hand_prev"):
+                        book["entries"][ptr]["hand_prev"] = prev["hand_prev"]
                 write_catalog_out(site, spec, lang, book["order"], book["entries"])
             print(f"FAIL [   CATALOG] {lang} {spec['source']} {ptr}: {e} (English kept)", file=sys.stderr)
             return
@@ -2992,10 +3502,14 @@ def run_catalogs(site, rig, langs, files=None, force=False, workers=1,
             print(f"FAIL [   CATALOG] {lang} {spec['source']} {ptr}: {e}", file=sys.stderr)
             return
         with lock:
-            prev = book["entries"].get(ptr) or {}
+            prev = book["entries"].get(ptr) or book["have"].get(ptr) or {}
             new = {"src": string_sha(text), "text": out}
             if prev.get("lock") and isinstance(prev.get("text"), str):
                 new["hand_prev"] = {"src": prev.get("src"), "text": prev["text"]}
+            elif prev.get("hand_prev"):
+                # the English changed again: the hand text is still the only
+                # copy a person wrote, so it travels with the string
+                new["hand_prev"] = prev["hand_prev"]
             book["entries"][ptr] = new
             write_catalog_out(site, spec, lang, book["order"], book["entries"])
             res["ok"] += 1
@@ -3013,6 +3527,14 @@ def run_catalogs(site, rig, langs, files=None, force=False, workers=1,
 
 
 # --------------------------------------------------------------- run logic
+def same_page(a, b):
+    """True when two page texts carry the same frontmatter fields and the same
+    body, whatever the YAML spelling."""
+    fa, ba = split_frontmatter(a)
+    fb, bb = split_frontmatter(b)
+    return ba.strip() == bb.strip() and _fm_dict(fa) == _fm_dict(fb)
+
+
 def backup_existing(site, out_abs, stamp):
     if not os.path.isfile(out_abs):
         return
@@ -3085,6 +3607,87 @@ def can_follow(site, manifest, rel_src, lang):
 
 
 FOLLOW_STATE = "FOLLOW(EDITED+STALE)"
+REPAIR_STATE = "REPAIR"
+NO_BASELINE_HELD = "cannot follow the English section by section ({why}); stays as it is"
+
+# ------------------------------------------------------------- attention
+# A page written with a number of its English still missing carries
+# `attention` in its manifest entry: {"numbers": [...], "parts": n,
+# "kept_previous": n, "tries": n, "at": ts}. Such a pair is never CURRENT
+# (classify reads it as STALE), so every run tries its flagged parts again --
+# ATTENTION_MAX_TRIES times for the same English; after that it is held for a
+# person and named by `status`, `report` and every run. It clears by itself
+# when the numbers are there (a later run, `repair`, or a hand fix: see
+# recheck_attention); `accept --files <page> --langs <lang>` is the way to say
+# "the page is right, the check is wrong".
+ATTENTION_MAX_TRIES = 3
+ATTENTION_MARK = "!"          # a baseline hash that matches no English text
+
+
+def mark_attention(base, site, source_text, losses):
+    """section_baseline() result with the flagged parts made unmatchable, so
+    the next run translates exactly those again (and keeps the rest)."""
+    if not base or not losses:
+        return base
+    flagged = [str(e.get("src") or "").strip() for e in losses if not e.get("field")]
+    fm_text, body = split_frontmatter(source_text)
+    secs = h2_sections(body)
+    sec_shas = list(base.get("src_sections") or [])
+    blocks = [list(b) if isinstance(b, list) else b for b in base.get("src_blocks") or []]
+    for i, sec in enumerate(secs):
+        hits = [f for f in flagged if f and (f in sec or sec in f)]
+        if not hits or i >= len(sec_shas):
+            continue
+        sec_shas[i] = ATTENTION_MARK
+        if i < len(blocks) and isinstance(blocks[i], list):
+            for j, b in enumerate(text_blocks(sec)):
+                if j < len(blocks[i]) and any(b in f or f in b for f in hits):
+                    blocks[i][j] = ATTENTION_MARK
+    fields = dict(base.get("src_fields") or {})
+    for e in losses:
+        if e.get("field") in fields:
+            fields[e["field"]] = ATTENTION_MARK
+    return {**base, "src_sections": sec_shas, "src_blocks": blocks, "src_fields": fields}
+
+
+def recheck_attention(site, manifest, sources=None):
+    """Clear `attention` on every pair whose sibling now carries the numbers
+    of its (unchanged) English, e.g. after a hand fix. Offline. -> number
+    cleared."""
+    n = 0
+    for rel_src in sources or discover_sources(site):
+        try:
+            src = read_text(os.path.join(site.root, rel_src))
+        except OSError:
+            continue
+        for lang in site.languages:
+            e = manifest.get(rel_src, lang)
+            if not e or not e.get("attention") or e.get("src_sha") != sha256_text(src):
+                continue
+            out_abs = os.path.join(site.root, sibling_path(rel_src, lang))
+            if not os.path.isfile(out_abs):
+                continue
+            sib = read_text(out_abs)
+            plan, why = number_repair_plan(site, src, sib, lang)
+            if plan is not None or why:
+                continue
+            new = {k: v for k, v in e.items() if k != "attention"}
+            new.update(section_baseline(site, src, sib))
+            manifest.set(rel_src, lang, new)
+            n += 1
+    return n
+
+
+def _attention_hold(entry, src_sha):
+    """Reason string when a pair's number repair has been tried often enough
+    for this English, else None."""
+    att = (entry or {}).get("attention") or {}
+    if att and entry.get("src_sha") == src_sha \
+            and int(att.get("tries", 0)) >= ATTENTION_MAX_TRIES:
+        return ("numbers still missing after " + str(att.get("tries")) + " tries ("
+                + ", ".join(str(x) for x in (att.get("numbers") or [])[:8])
+                + "); needs a person (fix the page, or `repair --files`)")
+    return None
 
 
 def build_jobs(site, manifest, langs, files, force, follow=False, held=None):
@@ -3099,6 +3702,12 @@ def build_jobs(site, manifest, langs, files, force, follow=False, held=None):
             continue
         if files and rel_src not in files:
             continue
+        hold = None if (force and files) else _attention_hold(
+            manifest.get(rel_src, lang), src_sha)
+        if hold and state in ("STALE", "EDITED+STALE"):
+            if held is not None:
+                held.append((rel_src, lang, hold))
+            continue
         if state in ("MISSING", "STALE"):
             jobs.append((rel_src, lang, state, src_sha))
         elif state == "EDITED+STALE" and follow and not force:
@@ -3106,7 +3715,7 @@ def build_jobs(site, manifest, langs, files, force, follow=False, held=None):
             if reuse is not None:
                 jobs.append((rel_src, lang, FOLLOW_STATE, src_sha))
             elif held is not None:
-                held.append((rel_src, lang, why))
+                held.append((rel_src, lang, NO_BASELINE_HELD.format(why=why)))
         elif state in ("UNTRACKED", "EDITED", "EDITED+STALE", "DRIFT",
                        "CURRENT") and force and files:
             # --force --files is the documented remedy, and it is the ONLY way
@@ -3118,6 +3727,40 @@ def build_jobs(site, manifest, langs, files, force, follow=False, held=None):
     # pairs that failed before go after the fresh ones (stable otherwise)
     jobs.sort(key=lambda j: int((fails.get(manifest_key(j[0], j[1])) or {}).get("n", 0)))
     return jobs, rows
+
+
+def repair_candidates(site, manifest, rows, langs, files, hand=False):
+    """-> (jobs, plans, skipped). Pairs that follow the current English but
+    do not carry all of its numbers, each with the plan that re-translates
+    only the affected parts (number_repair_plan). `hand`: also pairs a person
+    edited or made. skipped: [(rel_src, lang, reason)]."""
+    jobs, plans, skipped = [], {}, []
+    for (rel_src, lang), (state, src_sha) in sorted(rows.items()):
+        if lang not in langs or (files and rel_src not in files):
+            continue
+        entry = manifest.get(rel_src, lang) or {}
+        flagged = bool(entry.get("attention")) and entry.get("src_sha") == src_sha
+        if not (state in ("CURRENT", "DRIFT", "EDITED") or flagged):
+            continue          # missing, untracked, or behind the English: `run` first
+        try:
+            src = read_text(os.path.join(site.root, rel_src))
+            sib = read_text(os.path.join(site.root, sibling_path(rel_src, lang)))
+        except OSError:
+            continue
+        plan, why = number_repair_plan(site, src, sib, lang)
+        if plan is None:
+            if why:
+                skipped.append((rel_src, lang, f"cannot be repaired part by part ({why}); "
+                                               "re-translate it with --force --files"))
+            continue
+        if state in ("EDITED", "EDITED+STALE") and not hand:
+            skipped.append((rel_src, lang, "hand-edited (" + ", ".join(plan["lost"][:8])
+                            + "); --hand includes it"))
+            continue
+        plan["repair"] = True
+        jobs.append((rel_src, lang, REPAIR_STATE, src_sha))
+        plans[(rel_src, lang)] = plan
+    return jobs, plans, skipped
 
 
 def backfill_baselines(site, manifest, sources=None):
@@ -3154,6 +3797,58 @@ def prune_manifest(manifest, rows):
     return removed
 
 
+SITE_BUSY = 6     # same code as "rig leased": nothing is wrong, try again later
+
+
+class site_lock:
+    """One writer per site. `run`, `repair`, `baseline`, `accept` and `review`
+    all load the manifest, work for a while and save it whole: two of them at
+    once (an hourly timer slot and a hand-started catch-up) would each save
+    over the other's entries, and a page whose entry is lost reads as
+    hand-edited from then on. Non-blocking: the second one stands down with
+    SITE_BUSY. Advisory flock on POSIX; on a platform without fcntl there is
+    no lock (as before)."""
+
+    def __init__(self, site_name):
+        self.path = os.path.join(STATE_DIR, f"{site_name}.lock")
+        self.fh = None
+
+    def __enter__(self):
+        try:
+            import fcntl
+        except ImportError:
+            return self
+        os.makedirs(STATE_DIR, exist_ok=True)
+        self.fh = open(self.path, "a+")
+        try:
+            fcntl.flock(self.fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            self.fh.close()
+            self.fh = None
+            print("another transforge command is working on this site "
+                  f"(lock {self.path}); standing down", file=sys.stderr)
+            sys.exit(SITE_BUSY)
+        return self
+
+    def __exit__(self, *exc):
+        if self.fh:
+            self.fh.close()           # closing releases the flock
+            self.fh = None
+        return False
+
+
+def cmd_repair(args, sites):
+    """Re-translate only the parts (blocks, sections, fields) of already
+    translated pages that do not carry a number of their English, with the
+    numbers named to the model. A part is replaced only when the new text
+    carries them all; otherwise the page keeps its text and is flagged
+    (`attention`). Hand-edited pages only with --hand."""
+    args.repair = True
+    args.force = False
+    args.follow_english = False
+    return cmd_run(args, sites)
+
+
 def cmd_run(args, sites):
     """Run the site; whatever lease the run took on its pinned cards is
     released on every way out (normal end, error, Ctrl-C)."""
@@ -3174,31 +3869,45 @@ def _cmd_run(args, sites, box):
             die(f"language '{l}' not configured for site {site.name}")
     files = resolve_files(site, args.files)
     follow = bool(getattr(args, "follow_english", False) or site.follow_english)
-    if not args.dry_run and backfill_baselines(site, manifest, files):
+    repair = bool(getattr(args, "repair", False))
+    if backfill_baselines(site, manifest, files) + recheck_attention(site, manifest, files) \
+            and not args.dry_run:
         manifest.save()
-    held = []
-    jobs, rows = build_jobs(site, manifest, langs, files, args.force,
-                            follow=follow, held=held)
-    prune_manifest(manifest, rows)
+    held, plans = [], {}
+    if repair:
+        rows = scan_site(site, manifest)
+        jobs, plans, skipped = repair_candidates(
+            site, manifest, rows, langs, files, hand=bool(getattr(args, "hand", False)))
+        for rel, lang, why in skipped:
+            print(f"SKIP [{REPAIR_STATE:>18}] {lang} {rel}: {why}", file=sys.stderr)
+    else:
+        jobs, rows = build_jobs(site, manifest, langs, files, args.force,
+                                follow=follow, held=held)
+    if not args.dry_run:
+        prune_manifest(manifest, rows)
     if args.limit:
         jobs = jobs[: args.limit]
-    cat_pending = catalog_pending(site, langs, files, follow=follow)
+    cat_pending = 0 if repair else catalog_pending(site, langs, files, follow=follow)
     # In scope, but not a job without --force --files: a hand edit the source
     # has moved past. It is NOT current, so it must be named rather than
     # reported as "all current" -- that wording is what hid 61 of them.
     following = {(j[0], j[1]) for j in jobs if j[2] == FOLLOW_STATE}
-    protected = [(rel, lang) for (rel, lang), (state, _) in sorted(rows.items())
-                 if state == "EDITED+STALE" and lang in langs
-                 and (not files or rel in files) and (rel, lang) not in following]
+    protected = [] if repair else [
+        (rel, lang) for (rel, lang), (state, _) in sorted(rows.items())
+        if state == "EDITED+STALE" and lang in langs
+        and (not files or rel in files) and (rel, lang) not in following]
     for rel, lang, why in held:
-        print(f"HELD [{'EDITED+STALE':>18}] {lang} {rel}: cannot follow the English "
-              f"section by section ({why}); stays as it is", file=sys.stderr)
+        print(f"HELD [{rows[(rel, lang)][0]:>18}] {lang} {rel}: {why}", file=sys.stderr)
     if not jobs and not cat_pending:
         # Reachable only with a NON-empty match set: resolve_files() has already
         # exited 2 on a --files spec that named no source page, so "all current"
         # can no longer be printed over an empty selection.
         scope = (", ".join(files) if files else f"site {site.name}")
-        if protected:
+        if repair:
+            print(f"nothing to repair — no pair in scope is missing a number ({scope}, "
+                  + ", ".join(langs) + ")"
+                  + (f"; {len(skipped)} skipped (see above)" if skipped else ""))
+        elif protected:
             print(f"nothing to auto-translate ({scope}, " + ", ".join(langs) + "); "
                   f"{len(protected)} hand-edited sibling(s) are out of date "
                   f"(protected — re-translate with --force --files): "
@@ -3211,31 +3920,44 @@ def _cmd_run(args, sites, box):
           + ", ".join(sorted({j[2] for j in jobs}))
           + (f" + {cat_pending} catalog string(s)" if cat_pending else "")
           + f" | model {site.model}")
-    plans = {}
+    # What the sibling was when this run planned its work: a sibling that
+    # changes while the run is translating (a person saving a correction) is
+    # never overwritten -- see the check before the write in one().
+    planned_sha = {}
     for rel_src, lang, state, _ in jobs:
+        out_abs = os.path.join(site.root, sibling_path(rel_src, lang))
+        try:
+            planned_sha[(rel_src, lang)] = sha256_text(read_text(out_abs))
+        except OSError:
+            planned_sha[(rel_src, lang)] = None
         # --force means "from scratch": it never reuses a section
         if state in ("STALE", FOLLOW_STATE) and not args.force:
             reuse, _why = can_follow(site, manifest, rel_src, lang)
-            if reuse and (reuse["sections"] or reuse["blocks"] or reuse["fields"]):
+            if reuse and (reuse["sections"] or reuse["blocks"] or reuse["fields"]
+                          or reuse["prev"] or reuse["prev_fields"]):
                 plans[(rel_src, lang)] = reuse
     if args.dry_run:
         for rel_src, lang, state, _ in jobs:
             note = (" — replacing a HAND-EDITED sibling; it is backed up first"
                     if state in FORCE_HANDEDIT_STATES else "")
             p = plans.get((rel_src, lang))
-            if p:
+            if p and state == REPAIR_STATE:
+                note += (f" — {p['parts']} part(s) to re-translate for the numbers "
+                         + ", ".join(p["lost"][:10]) + "; the rest kept")
+            elif p:
                 note += (f" — {p['total'] - len(p['sections'])} of {p['total']} "
                          f"section(s) to translate, the rest kept"
                          + (f" ({p['blocks_changed'] - p['blocks_kept']} of "
                             f"{p['blocks_changed']} block(s) in them)"
                             if p["blocks_kept"] else ""))
-            print(f"  would translate [{state}] {rel_src} -> "
-                  f"{sibling_path(rel_src, lang)}{note}")
-        print_catalog_plan(site, langs, files, args.force, follow=follow)
+            print(f"  would {'repair' if state == REPAIR_STATE else 'translate'} "
+                  f"[{state}] {rel_src} -> {sibling_path(rel_src, lang)}{note}")
+        if not repair:
+            print_catalog_plan(site, langs, files, args.force, follow=follow)
         return 0
 
     stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-    results = {"ok": 0, "fail": 0, "leased": 0}
+    results = {"ok": 0, "fail": 0, "leased": 0, "attention": 0, "changed": 0}
     lock = threading.Lock()
     rig = None
     t_start = time.time()
@@ -3298,53 +4020,90 @@ def _cmd_run(args, sites, box):
                       f"{reuse['total'] - len(reuse['sections'])} section(s) to translate"
                       + (f", {reuse['blocks_kept']} of their {reuse['blocks_changed']} "
                          "block(s) kept" if reuse["blocks_kept"] else ""))
+            info = {}
             out_text, recovered_via = translate_with_recovery(
                 site, rig, source_text, lang,
                 log=lambda m: print(f"RETRY[{state:>18}] {lang} {rel_src}: {m}",
                                     file=sys.stderr),
-                reuse=reuse)
-            with lock:
-                backup_existing(site, out_abs, stamp)
-            write_atomic(out_abs, out_text)
+                reuse=reuse, info=info)
+            losses = info.get("numbers") or []
+            try:
+                cur_text = read_text(out_abs)
+                cur_sha = sha256_text(cur_text)
+            except OSError:
+                cur_text = cur_sha = None
+            if cur_sha != planned_sha.get((rel_src, lang)):
+                # somebody saved this sibling while it was being translated
+                with lock:
+                    results["changed"] += 1
+                print(f"SKIP [{state:>18}] {lang} {rel_src}: the sibling changed "
+                      "while this run was working on it; left as it is (the next "
+                      "run picks it up)", file=sys.stderr)
+                return
+            # (the frontmatter is re-serialised on the way: the same fields in
+            # another YAML spelling are not a change worth a write)
+            unchanged = cur_text is not None and same_page(cur_text, out_text)
+            if unchanged:
+                out_text = cur_text
+            else:
+                with lock:
+                    backup_existing(site, out_abs, stamp)
+                write_atomic(out_abs, out_text)
             dur = time.time() - t0
             prev = manifest.get(rel_src, lang) or {}
             entry = {
                 "src_sha": src_sha, "out_sha": sha256_text(out_text),
                 "cfg": site.cfg_hash(), "model": site.model, "out": out_rel,
                 "translated_at": now_iso(), "duration_s": round(dur, 1)}
-            entry.update(section_baseline(site, source_text, out_text))
+            entry.update(mark_attention(section_baseline(site, source_text, out_text),
+                                        site, source_text, losses))
             if recovered_via:
                 entry["recovered_via"] = recovered_via
             if reuse:
                 entry["reused_sections"] = len(reuse["sections"])
-                if reuse["sections"] and len(reuse["sections"]) == reuse["total"] \
-                        and len(reuse["fields"]) == len(entry.get("src_fields") or {}):
-                    # nothing new was translated: the text is the old one
+                if state == REPAIR_STATE or (
+                        reuse["sections"] and len(reuse["sections"]) == reuse["total"]
+                        and len(reuse["fields"]) == len(entry.get("src_fields") or {})):
+                    # (almost) nothing new was translated: the text is the old one
                     entry["cfg"] = prev.get("cfg", entry["cfg"])
                     entry["model"] = prev.get("model", entry["model"])
             if state == FOLLOW_STATE:
                 entry["followed_english_at"] = now_iso()
-            lost = number_problems(source_text, out_text, lang, site)
-            if lost:
-                entry["check"] = {"numbers": lost[:20]}
+            if state == REPAIR_STATE:
+                entry["numbers_repaired_at"] = now_iso()
+                if "review" in prev:
+                    entry["review"] = prev["review"]
+            if unchanged and (prev.get("hand") or prev.get("out_sha") not in (None, cur_sha)):
+                entry["hand"] = True      # still a person's text: stays protected
+            lost = []
+            for e in losses:
+                lost += [d for d in e["lost"] if d not in lost]
+            if losses:
+                same = prev.get("src_sha") == src_sha
+                tries = int(((prev.get("attention") or {}).get("tries", 0)) if same else 0) + 1
+                entry["attention"] = {
+                    "numbers": lost[:20], "parts": len(losses),
+                    "kept_previous": sum(1 for e in losses if e.get("kept_previous")),
+                    "tries": tries, "at": now_iso()}
             manifest.set(rel_src, lang, entry)
             clear_failure(site, rel_src, lang)
             with lock:
-                results["ok"] += 1
+                results["ok" if not losses else "attention"] += 1
                 if recovered_via:
                     results["recovered"] = results.get("recovered", 0) + 1
                 manifest.save()
-            print(f"OK   [{state:>18}] {lang} {rel_src} ({dur:.0f}s)"
-                  + (f" [recovered_via: {recovered_via}]" if recovered_via else ""))
-            _, increased = glossary_deltas(source_text, out_text, site)
-            if increased:
-                print(f"WARN [{state:>18}] {lang} {rel_src}: glossary terms used "
-                      "more often than the source (spot-check for bleed): "
-                      + ", ".join(increased), file=sys.stderr)
-            if lost:
-                print(f"WARN [{state:>18}] {lang} {rel_src}: numbers missing from "
-                      "the translation (spot-check): " + ", ".join(lost[:12]),
-                      file=sys.stderr)
+            if losses:
+                kept = entry["attention"]["kept_previous"]
+                print(f"ATTN [{state:>18}] {lang} {rel_src}: numbers still missing "
+                      "after the repair attempts: " + ", ".join(lost[:12])
+                      + (f" ({kept} part(s) keep their previous text)" if kept else "")
+                      + " — written, NOT marked current"
+                      + (" (try " + str(entry["attention"]["tries"]) + " of "
+                         + str(ATTENTION_MAX_TRIES) + ")"), file=sys.stderr)
+            else:
+                print(f"OK   [{state:>18}] {lang} {rel_src} ({dur:.0f}s)"
+                      + (f" [recovered_via: {recovered_via}]" if recovered_via else "")
+                      + (" [nothing to write: text unchanged]" if unchanged else ""))
         except QuotaExhausted as e:
             with lock:
                 results["quota"] = results.get("quota", 0) + 1
@@ -3386,7 +4145,9 @@ def _cmd_run(args, sites, box):
         manifest.save()
         print(f"done: {results['ok']} ok, {results['fail']} failed, 0 deferred "
               f"(no model call needed) in {time.time() - t_start:.0f}s")
-        return 1 if results["fail"] else 0
+        if results["fail"] or results["attention"]:
+            return 1
+        return 6 if results["changed"] else 0
 
     rig = Rig(site)
     if site.devices:
@@ -3442,7 +4203,11 @@ def _cmd_run(args, sites, box):
     print(f"done: {results['ok']} ok"
           + (f" ({results['recovered']} self-recovered)" if results.get("recovered") else "")
           + f", {results['fail']} failed, "
-          f"{results['leased']} deferred (rig leased) in {dur:.0f}s "
+          + (f"{results['attention']} written but need attention (numbers), "
+             if results["attention"] else "")
+          + (f"{results['changed']} left alone (changed during the run), "
+             if results["changed"] else "")
+          + f"{results['leased']} deferred (rig leased) in {dur:.0f}s "
           f"({workers} workers)")
     if lease_state.get("auth"):
         # the lease list became unreadable mid-run (key revoked/rotated): a
@@ -3451,9 +4216,9 @@ def _cmd_run(args, sites, box):
         return USAGE_ERROR
     if results.get("quota"):
         return QUOTA_EXHAUSTED
-    if results["fail"]:
+    if results["fail"] or results["attention"]:
         return 1
-    return 6 if results["leased"] else 0
+    return 6 if (results["leased"] or results["changed"]) else 0
 
 
 def under_root(path, root):
@@ -3635,6 +4400,13 @@ def cmd_status(args, sites):
         if stale_edited:
             print(f"  -> {stale_edited} hand-edited sibling(s) are out of date too "
                   f"(protected — re-translate with --force --files)")
+        flagged = sorted((lang, rel) for (rel, lang) in rows
+                         if (manifest.get(rel, lang) or {}).get("attention"))
+        if flagged:
+            print(f"  -> {len(flagged)} of those were written with a number of the "
+                  "English still missing (never counted as current): "
+                  + ", ".join(f"{lang} {os.path.basename(rel)}" for lang, rel in flagged[:12])
+                  + (" ..." if len(flagged) > 12 else ""))
         specs = catalog_specs(site)
         if specs:
             per = {l: [catalog_state(site, c, l) for c in specs] for l in site.languages}
@@ -3702,6 +4474,24 @@ def cmd_accept(args, sites):
     return 0
 
 
+def skeleton_deltas(en_text, sib_text, lang, site):
+    """What a sibling's body lacks to be a translation of THIS English: the
+    markers that follow an English edit (headings, links and their targets,
+    images, tables, code spans). Paragraph and emphasis counts are left out:
+    a person translating by hand merges and splits those freely."""
+    _, eb = split_frontmatter(en_text)
+    _, sb = split_frontmatter(sib_text)
+    sb = strip_lang_prefix(sb, lang, site)
+    out = [f"{name} {a} -> {b}" for name, pat in STRUCTURE_CHECKS
+           for a, b in [(count(eb, pat), count(sb, pat))] if a != b]
+    a, b = len(MD_HEADING_RE.findall(_without_code(eb))), len(MD_HEADING_RE.findall(_without_code(sb)))
+    if a != b:
+        out.append(f"markdown headings {a} -> {b}")
+    out += [f"{name} {a} -> {b}" for name, a, b in md_code_deltas(eb, sb)]
+    out += link_target_problems(eb, sb, lang, site)
+    return out
+
+
 def cmd_baseline(args, sites):
     """Record section baselines so siblings can follow English section by
     section (see reuse_plan). Writes only the manifest, never a page.
@@ -3718,6 +4508,15 @@ def cmd_baseline(args, sites):
         skipped). The record is marked `hand`, so
         the pair stays protected (EDITED, or EDITED+STALE once the English
         moves on) and follows English only under follow_english.
+
+    A wrong record is the worst outcome there is (a stale page that reads as
+    current for good), so a hand record is written only when the sibling also
+    LOOKS like a translation of that English: same headings, links, images,
+    tables and code spans (skeleton_deltas). A sibling that fails that is
+    skipped and stays "untracked" (reported, never called current). Numbers of
+    the English the sibling lacks are listed ("check"); `repair --hand` fixes
+    those parts. Records that rest on file dates for an English page edited
+    shortly before the sibling was saved are listed too: read those by eye.
     """
     site = pick_site(sites, args.site)
     manifest = Manifest(site.name)
@@ -3736,7 +4535,7 @@ def cmd_baseline(args, sites):
                     continue
     snap_root = os.path.expanduser(args.untracked_from) if args.untracked_from else None
     n_old = n_hand = 0
-    skipped = []
+    skipped, check, dated = [], [], []
     for rel in sources:
         for lang in site.languages:
             out_rel = sibling_path(rel, lang)
@@ -3775,16 +4574,36 @@ def cmd_baseline(args, sites):
                 if not base:
                     skipped.append((lang, rel, "section counts differ"))
                     continue
+                differs = skeleton_deltas(old_text, sib, lang, site)
+                if differs:
+                    skipped.append((lang, rel, "does not look like a translation of "
+                                    "that English (" + "; ".join(differs[:3]) + ")"))
+                    continue
+                plan, _why = number_repair_plan(site, old_text, sib, lang)
+                if plan:
+                    check.append((lang, rel, plan["lost"]))
+                gap = os.path.getmtime(out_abs) - os.path.getmtime(snap)
+                if 0 <= gap < 3 * 86400:
+                    dated.append((lang, rel, gap / 3600.0))
                 manifest.set(rel, lang, {
                     "src_sha": sha256_text(old_text), "out_sha": sha256_text(sib),
                     "cfg": site.cfg_hash(), "model": "(hand-made)", "out": out_rel,
                     "translated_at": now_iso(), "duration_s": 0, "hand": True,
                     **base})
                 n_hand += 1
-    for lang, rel, why in skipped[:60]:
+    for lang, rel, why in skipped[:80]:
         print(f"  skipped {lang} {rel}: {why}")
+    for lang, rel, lost in check[:80]:
+        print(f"  check   {lang} {rel}: numbers of the English not in the sibling: "
+              + ", ".join(lost[:8]))
+    if dated:
+        print(f"  {len(dated)} hand-made record(s) rest on file dates: the English was "
+              "edited less than 3 days before the sibling was saved. Read these by eye:")
+        for lang, rel, hours in sorted(dated, key=lambda d: d[2])[:80]:
+            print(f"    dated   {lang} {rel}: sibling saved {hours:.1f} h after the English")
     print(f"baseline: {n_cur} from the current English, {n_old} from old English, "
-          f"{n_hand} hand-made record(s); {len(skipped)} skipped"
+          f"{n_hand} hand-made record(s); {len(skipped)} skipped, "
+          f"{len(check)} with numbers to check"
           + (" (dry run: nothing written)" if args.dry_run else ""))
     if not args.dry_run:
         manifest.save()
@@ -3805,11 +4624,6 @@ def cmd_verify(args, sites):
             if problems:
                 bad += 1
                 print(f"BAD {lang} {rel_src}: {'; '.join(problems)}")
-            _, increased = glossary_deltas(src, out_text, site)
-            if increased:
-                print(f"WARN {lang} {rel_src}: glossary terms used more often "
-                      f"than the source (spot-check for bleed): "
-                      + ", ".join(increased))
     print(f"verify: {bad} problem file(s)" if bad else "verify: all structural checks pass")
     return 1 if bad else 0
 
@@ -3916,6 +4730,7 @@ def cmd_report(args, sites):
     total_todo = 0
     total_protected = 0
     total_unknown = 0
+    total_attention = 0
     for site in sites.values():
         manifest = Manifest(site.name)
         try:
@@ -3975,17 +4790,31 @@ def cmd_report(args, sites):
                 rel, _, lang = k.rpartition("|")
                 lines.append(f"    - {lang} {rel}: {n} run(s) since "
                              f"{str(v.get('first', '?'))[:10]} — {v.get('why', '')[:120]}")
-        checks = []
-        for (rel, lang), (st, _) in sorted(rows.items()):
-            e = manifest.get(rel, lang) or {}
-            nums = (e.get("check") or {}).get("numbers")
-            if nums and st in ("CURRENT", "DRIFT"):
-                checks.append((rel, lang, nums))
-        if checks:
-            lines.append(f"  - {len(checks)} page(s) with numbers to check (the "
-                         "translation does not carry them):")
-            for rel, lang, nums in checks[:15]:
-                lines.append(f"    - {lang} {rel}: " + ", ".join(nums[:8]))
+        flagged = [(rel, lang, (manifest.get(rel, lang) or {}).get("attention"))
+                   for (rel, lang) in sorted(rows)
+                   if (manifest.get(rel, lang) or {}).get("attention")]
+        if flagged:
+            total_attention += len(flagged)
+            lines.append(f"  - {len(flagged)} pair(s) NEED ATTENTION: written with a number "
+                         "of the English still missing, never counted as current:")
+            for rel, lang, att in flagged[:20]:
+                held = int(att.get("tries", 0)) >= ATTENTION_MAX_TRIES
+                lines.append(f"    - {lang} {rel}: " + ", ".join(
+                    str(x) for x in (att.get("numbers") or [])[:8])
+                    + (f" ({att.get('kept_previous')} part(s) keep their previous text)"
+                       if att.get("kept_previous") else "")
+                    + (" — HELD after " + str(att.get("tries")) + " tries: a person must "
+                       "fix the page (or `repair --files`, or `accept` if the page is right)"
+                       if held else f" — try {att.get('tries')} of {ATTENTION_MAX_TRIES}"))
+        jobs_r, _plans, skipped_r = repair_candidates(
+            site, manifest, rows, site.languages, None, hand=False)
+        hand_r = [x for x in skipped_r if x[2].startswith("hand-edited")]
+        jobs_r = [j for j in jobs_r if not (manifest.get(j[0], j[1]) or {}).get("attention")]
+        if jobs_r or hand_r:
+            lines.append(f"  - {len(jobs_r)} translated pair(s) follow the current English "
+                         f"but miss a number of it (plus {len(hand_r)} hand-edited): "
+                         "`transforge repair --dry-run` lists them, `transforge repair` "
+                         "re-translates only the affected parts")
         cat_todo = catalog_pending(site, site.languages)
         if catalog_specs(site):
             lines.append(f"  - string catalogs: {cat_todo} string(s) pending")
@@ -3998,6 +4827,9 @@ def cmd_report(args, sites):
                      f"date. A plain run will not touch them: re-translate with "
                      f"`transforge run --site <name> --force --files <slug> "
                      f"--langs <lang>`.")
+    if total_attention:
+        lines.append(f"- {total_attention} pair(s) need attention (numbers): they are "
+                     "counted as stale above; see the list.")
     if not total_todo and not total_protected and not total_unknown:
         lines.append("- All translations current. Nothing to do.")
     elif not total_todo and not total_protected:
@@ -4208,6 +5040,18 @@ def main():
     p.add_argument("--workers", type=int)
     p.add_argument("--no-warmup", action="store_true")
     p.add_argument("--limit", type=int)
+    p = sub.add_parser(
+        "repair", help="re-translate only the parts of translated pages that lost a number",
+        description=cmd_repair.__doc__)
+    common(p, files=True)
+    p.add_argument("--hand", action="store_true",
+                   help="also repair pages a person edited or made (the part is "
+                        "replaced only if the new text carries every number; the "
+                        "old file is backed up)")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--workers", type=int)
+    p.add_argument("--no-warmup", action="store_true")
+    p.add_argument("--limit", type=int)
     p = sub.add_parser("single")
     p.add_argument("file"); p.add_argument("--lang", required=True)
     p.add_argument("--out"); p.add_argument("--site")
@@ -4272,11 +5116,17 @@ def main():
     fn = {"status": cmd_status, "plan": cmd_plan, "run": cmd_run,
           "single": cmd_single, "text": cmd_text, "accept": cmd_accept,
           "verify": cmd_verify, "warmup": cmd_warmup, "models": cmd_models,
-          "baseline": cmd_baseline,
+          "baseline": cmd_baseline, "repair": cmd_repair,
           "report": cmd_report, "config": cmd_config,
           "review": _review.cmd_review}[args.cmd]
     try:
-        rc = fn(args, sites)
+        writes = (args.cmd in ("run", "repair", "baseline", "accept", "review")
+                  and not getattr(args, "dry_run", False))
+        if writes:
+            with site_lock(pick_site(sites, args.site).name):
+                rc = fn(args, sites)
+        else:
+            rc = fn(args, sites)
     except RigAuthError as e:
         print(str(e), file=sys.stderr)
         rc = USAGE_ERROR
@@ -4292,7 +5142,7 @@ def main():
     except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
         print(f"rig unreachable: {e}", file=sys.stderr)
         rc = 4
-    if args.cmd in ("run", "single", "text", "accept", "warmup", "review"):
+    if args.cmd in ("run", "repair", "single", "text", "accept", "warmup", "review"):
         log_event("command", cmd=args.cmd, exit=rc)
     sys.exit(rc)
 
