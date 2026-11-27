@@ -19,7 +19,7 @@ from _fakesf import FakeStudioForge
 tf = g.tf
 
 BENCH_5090 = {"holder": "crucibleforge", "kind": "benchmark", "devices": [0, 1]}
-LANE2_3090 = {"holder": "mb45lane2", "kind": "benchmark", "devices": [2]}
+LANE2_3090 = {"holder": "bench-lane-2", "kind": "benchmark", "devices": [2]}
 SPEECH = {"holder": "speechforge", "kind": "other", "devices": [3]}
 READY = {"model_id": "vendor/m", "state": "ready",
          "plan": {"parallel": 2, "ctx_per_slot": 16384, "devices": [2]}}
@@ -255,13 +255,13 @@ class TestLeaseGate(_Case):
             self.rig_server(sf, [])
             sf.route("POST", "/api/leases", 409,
                      {"error": {"code": "lease_conflict",
-                                "studioforge": {"lease": {"holder": "mb45lane2"}}}})
+                                "studioforge": {"lease": {"holder": "bench-lane-2"}}}})
             rig = tf.Rig(make_site(endpoint=sf.url, devices=[2]))
             err = io.StringIO()
             with self.assertRaises(SystemExit) as cm, contextlib.redirect_stderr(err):
                 tf.warmup(rig.site, rig)
         self.assertEqual(cm.exception.code, 6)
-        self.assertIn("mb45lane2", err.getvalue())
+        self.assertIn("bench-lane-2", err.getvalue())
 
     def test_key_without_lease_rights_runs_pinned_without_a_lease(self):
         with FakeStudioForge() as sf:
@@ -338,7 +338,7 @@ class TestPlacementOptions(_Case):
             if (method, path) == ("POST", "/api/leases"):
                 if body["devices"] in list(lease_refused):
                     raise refusal(409, {"error": {"code": "lease_conflict", "studioforge": {
-                        "lease": {"holder": "mb45lane2", "devices": body["devices"]}}}})
+                        "lease": {"holder": "bench-lane-2", "devices": body["devices"]}}}})
                 state["n"] += 1
                 return {"lease_id": "L%d" % state["n"]}
             if method == "POST" and path.endswith("/load"):
@@ -387,7 +387,7 @@ class TestPlacementOptions(_Case):
         rig, n, calls, err = self.warm(make_site(devices=[2, 3]),
                                        leases=[LANE2_3090, SPEECH])
         self.assertEqual(n, 6)
-        self.assertIn("mb45lane2", err)
+        self.assertIn("bench-lane-2", err)
         self.assertEqual(self.posted(calls, "/api/leases"), [])
         self.assertEqual(self.posted(calls, "/load"), [])
 
