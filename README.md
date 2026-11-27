@@ -702,7 +702,14 @@ English fails, for Latin-script languages too.
 
 Addresses: Markdown links (`[text](address)`) are handled like `href`: counted,
 put back from the English when the model mangles one, and given the `/<lang>/`
-prefix when the page exists in that language. A copy that carries a link or
+prefix when the page exists in that language. A link inside FRONTMATTER text gets the
+prefix only when the site builds that address for that language: the copy must
+exist and, when the site has a built tree (`built_root`, default the site
+root), the page must be in it at `/<lang>/<dir>/<slug>/` — a site may build an
+article somewhere else than its file name suggests, and a frontmatter string
+reaches the template as written. Nothing built for the address yet, or a copy
+newer than the last build, and the copy decides. In the body the copy decides,
+as always (a site generator post-processes body links). A copy that carries a link or
 image address its English does not have (the prefix aside) fails, in a run and
 in `verify`, whoever wrote it: a mangled URL and a placeholder nobody filled in
 are both dead links.

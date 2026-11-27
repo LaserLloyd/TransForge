@@ -509,5 +509,102 @@ class TestConfigShowsDevicesAsWritten(_Run):
             self.assertIn(shown, out)
 
 
+# ------------------------------------------- a prefix only where the site builds
+def fm_end(text):
+    """Offset where the body of a page text starts."""
+    return text.index("\n---\n", 3) + 5
+
+
+class TestFrontmatterLinkPrefixNeedsABuiltAddress(_Run):
+    """The copy of an article existed in Korean, but the site builds that
+    article under its section (/ko/<section>/docs/<slug>/), not at
+    /ko/projects/<slug>/. In a BODY the site generator re-points such a link;
+    a link inside frontmatter text reaches the template as written.
+    `repair --links` prefixed the frontmatter links of five About pages and
+    the site's link check found five dead links."""
+
+    INTRO = "[the engine](/projects/bar/)"
+
+    def setUp(self):
+        super().setUp()
+        self.site = self.make_site(link_dirs=["projects"])
+        self.en = ("---\ntitle: \"T\"\nintro: \"Run " + self.INTRO + " yourself.\"\n---\n\n"
+                   + f"<p>{FILLER}</p>\n\n" + 'See [bar](/projects/bar/) and <a href="/projects/bar/">bar</a>.\n')
+        write(self.src_abs, self.en)
+        self.bar_copy = os.path.join(self.root, "content/projects/bar.ja.md")
+        write(os.path.join(self.root, "content/projects/bar.md"), "---\ntitle: b\n---\n\n<p>b</p>\n")
+        write(self.bar_copy, "---\ntitle: b\n---\n\n<p>b</p>\n")
+        os.utime(self.bar_copy, (1000, 1000))
+        # the built tree: the English address is built (after the copy was
+        # written); the Japanese page is built somewhere else
+        self.en_built = os.path.join(self.root, "projects/bar/index.html")
+        write(self.en_built, "<html>redirect</html>")
+        write(os.path.join(self.root, "ja/section/docs/bar/index.html"), "<html>bar</html>")
+        os.utime(self.en_built, (2000, 2000))
+        self.hand = fake_ja(self.en).replace("訳:", "HAND:")
+        body = self.hand[fm_end(self.hand):]
+        # what a correct copy looks like: body links follow the copy, the
+        # frontmatter link stays at the address the site builds
+        self.right = (self.hand[:fm_end(self.hand)]
+                      + body.replace("/projects/bar/", "/ja/projects/bar/"))
+
+    def prefixed_problems(self, text):
+        return [p for p in tf.verify_structure(self.en, text, "ja", self.site) if "prefixed" in p]
+
+    def relink(self, **kw):
+        return self.cmd(tf.cmd_repair, links=True, hand=False, **kw)
+
+    def test_a_run_leaves_the_frontmatter_link_at_the_address_that_exists(self):
+        rc, out = self.cmd(tf.cmd_run, files=[self.rel])
+        self.assertEqual(rc, 0, out)
+        text = tf.read_text(self.sib_abs)
+        self.assertIn(self.INTRO, text[:fm_end(text)])
+        self.assertEqual(text[fm_end(text):].count("/ja/projects/bar/"), 2)
+
+    def test_repair_links_proposes_nothing_for_it_and_verify_expects_nothing(self):
+        write(self.sib_abs, self.right)
+        rc, out = self.relink(dry_run=True)
+        self.assertIn("relink: 0 file(s)", out)
+        self.assertEqual(self.prefixed_problems(self.right), [])
+
+    def test_a_prefix_already_written_there_is_named_and_taken_back(self):
+        wrong = self.hand.replace("/projects/bar/", "/ja/projects/bar/")
+        write(self.sib_abs, wrong)
+        problems = self.prefixed_problems(wrong)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("the site builds no page at that address", problems[0])
+        self.relink()
+        self.assertEqual(tf.read_text(self.sib_abs), self.right)
+
+    def test_a_redirect_the_site_builds_at_the_old_address_counts(self):
+        write(self.sib_abs, self.hand)
+        self.relink()
+        self.assertEqual(tf.read_text(self.sib_abs), self.right)      # nothing built there
+        write(os.path.join(self.root, "ja/projects/bar/index.html"), "<html>redirect</html>")
+        self.relink()
+        self.assertEqual(tf.read_text(self.sib_abs).count("/ja/projects/bar/"), 3)
+
+    def test_a_copy_newer_than_the_last_build_is_taken_at_its_word(self):
+        write(self.sib_abs, self.hand)
+        self.relink()
+        self.assertEqual(tf.read_text(self.sib_abs), self.right)      # built since, not there
+        os.utime(self.bar_copy, (3000, 3000))          # translated after the last build
+        self.relink()
+        self.assertEqual(tf.read_text(self.sib_abs).count("/ja/projects/bar/"), 3)
+
+    def test_built_root_can_be_another_folder(self):
+        out_dir = os.path.join(self.root, "_public")
+        write(os.path.join(out_dir, "projects/bar/index.html"), "<html>redirect</html>")
+        os.utime(os.path.join(out_dir, "projects/bar/index.html"), (2000, 2000))
+        write(os.path.join(self.root, "ja/projects/bar/index.html"), "<html>stale</html>")
+        self.site = self.make_site(link_dirs=["projects"], built_root=out_dir)
+        write(self.sib_abs, self.hand)
+        self.relink()
+        self.assertEqual(tf.read_text(self.sib_abs), self.right)      # not in THAT tree
+        write(os.path.join(out_dir, "ja/projects/bar/index.html"), "<html>bar</html>")
+        self.relink()
+        self.assertEqual(tf.read_text(self.sib_abs).count("/ja/projects/bar/"), 3)
+
+
 if __name__ == "__main__":
     unittest.main()

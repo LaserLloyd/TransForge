@@ -410,6 +410,9 @@ class SiteConfig:
         self.lang_names.update(merged.get("lang_names") or {})
         self.link_dirs = merged.get("link_dirs", [])
         self.pages_dir = merged.get("pages_dir", "content/pages")
+        # where the site's built pages are (see _translation_exists)
+        self.built_root = os.path.normpath(os.path.expanduser(
+            merged.get("built_root") or self.root))
         self.site_description = merged.get("site_description", "")
         self.no_translate = merged.get("no_translate", [])
         self.translate_fields = merged.get("translate_fields", [])
@@ -2268,13 +2271,63 @@ def link_target_problems(src_body, out_body, lang, site):
     return [f"link target changed: {a} -> {b}" for a, b in zip(lost, new)][:5]
 
 
-def _translation_exists(site, link_dir, slug, lang):
+def _translation_file(site, link_dir, slug, lang):
+    """The language copy behind an internal address, or None."""
     slug = slug.split("#")[0]
-    content_root = os.path.join(site.root, "content")
-    return any(os.path.isfile(p) for p in (
-        os.path.join(content_root, link_dir, f"{slug}.{lang}.md"),
-        os.path.join(site.root, site.pages_dir, f"{slug}.{lang}.md"),
-    ))
+    for p in (os.path.join(site.root, "content", link_dir, f"{slug}.{lang}.md"),
+              os.path.join(site.root, site.pages_dir, f"{slug}.{lang}.md")):
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def _translation_exists(site, link_dir, slug, lang, as_written=False):
+    """True when a link to /<link_dir>/<slug>/ may carry the /<lang>/ prefix.
+
+    In the BODY the copy decides, as always: the page exists in that language,
+    and a site generator post-processes body links (it is the generator that
+    knows an article moved and points the link at its new address).
+
+    `as_written` (links inside FRONTMATTER text): such a string reaches a
+    template raw, so the address must exist exactly as written. A site can
+    build an article somewhere else than its file suggests (filed under a
+    section and built at /<lang>/<section>/docs/<slug>/, with a redirect at
+    the old address only in the languages that ever had one): then the copy
+    exists in every language and the address in some. On 2026-11-27 a
+    prefix written into five About pages' frontmatter was a dead link. So
+    there the built tree decides when it knows the page:
+
+      * the page is in the built tree at that address -> yes;
+      * it is not, although the English address has been built since the
+        copy was written -> no: the site does not put it there;
+      * nothing built for the address yet, or the copy is newer than the
+        last build (a fresh translation) -> the copy decides.
+
+    `built_root` (config, default the site root) is where the built pages
+    are: <built_root>/<lang>/<link_dir>/<slug>/index.html."""
+    copy = _translation_file(site, link_dir, slug, lang)
+    if copy is None:
+        return False
+    if not as_written:
+        return True
+    slug = slug.split("#")[0]
+    tail = [link_dir] if slug == link_dir else [link_dir, slug]
+    built_root = getattr(site, "built_root", None) or site.root
+    if os.path.isfile(os.path.join(built_root, lang, *tail, "index.html")):
+        return True
+    en_built = os.path.join(built_root, *tail, "index.html")
+    try:
+        return os.path.getmtime(copy) > os.path.getmtime(en_built)
+    except OSError:
+        return True                   # no built page for this address: the copy decides
+
+
+def frontmatter_end(text):
+    """Offset where the body starts (0 when the text has no frontmatter)."""
+    if not text.startswith("---"):
+        return 0
+    m = re.search(r"\n---[ \t]*(?:\n|$)", text[3:])
+    return 3 + m.end() if m else 0
 
 
 def link_dirs_pattern(site):
@@ -2290,11 +2343,13 @@ def rewrite_internal_links(text, lang, site):
         return text
     dirs = link_dirs_pattern(site)
 
+    body_at = frontmatter_end(text)
+
     def _repl(m):
         link_dir, slug, trailing = m.group(2), m.group(3), m.group(4)
         if not slug:
             slug = link_dir
-        if _translation_exists(site, link_dir, slug, lang):
+        if _translation_exists(site, link_dir, slug, lang, as_written=m.start() < body_at):
             if slug == link_dir and not m.group(3):
                 return f'{m.group(1)}/{lang}/{link_dir}/{trailing}'
             return f'{m.group(1)}/{lang}/{link_dir}/{slug}{trailing}'
@@ -3280,15 +3335,18 @@ def verify_structure(src, out, lang, site):
             problems.append(
                 f"internal links: source={bare_src}, output bare={bare_out}, "
                 f"prefixed /{lang}/={pref_out}")
+        body_at = frontmatter_end(out)
         for m in re.finditer(rf'{LINK_OPEN}/({dirs})/([^"/)\s]*)(/?)', out):
             link_dir, slug = m.group(2), m.group(3) or m.group(2)
-            if _translation_exists(site, link_dir, slug, lang):
+            if _translation_exists(site, link_dir, slug, lang, m.start() < body_at):
                 problems.append(f"link should be /{lang}/-prefixed: /{link_dir}/{slug}/")
         for m in re.finditer(rf'{LINK_OPEN}/{re.escape(lang)}/({dirs})/([^"/)\s]*)(/?)', out):
             link_dir, slug = m.group(2), m.group(3) or m.group(2)
-            if not _translation_exists(site, link_dir, slug, lang):
+            if not _translation_exists(site, link_dir, slug, lang, m.start() < body_at):
                 problems.append(
-                    f"link /{lang}/-prefixed but no translation: /{lang}/{link_dir}/{slug}/")
+                    f"link /{lang}/-prefixed but no translation: /{lang}/{link_dir}/{slug}/"
+                    + (" (the copy exists, but the site builds no page at that address)"
+                       if _translation_file(site, link_dir, slug, lang) else ""))
     if nsfw_introduced(src, out) and not nsfw_introduced(src_body, out_body):
         problems.append("the word NSFW (not in the English): 0 -> "
                         + str(len(NSFW_RE.findall(out))))     # in the frontmatter
