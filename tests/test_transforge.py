@@ -470,7 +470,7 @@ class TestSiblingPath(unittest.TestCase):
 class TestCfgHash(unittest.TestCase):
     def base(self, **over):
         kw = dict(model="m1", prompt_template="instruct",
-                  no_translate=["OpenClaw"], style={"ja": "polite"},
+                  no_translate=["AcmeBot"], style={"ja": "polite"},
                   site_description="desc", translate_fields=["title"],
                   temperature=0.3)
         kw.update(over)
@@ -481,7 +481,7 @@ class TestCfgHash(unittest.TestCase):
 
     def test_changes_with_no_translate(self):
         self.assertNotEqual(self.base().cfg_hash(),
-                            self.base(no_translate=["OpenClaw", "DisPatch"]).cfg_hash())
+                            self.base(no_translate=["AcmeBot", "AcmeChat"]).cfg_hash())
 
     def test_unchanged_by_concurrency(self):
         self.assertEqual(self.base(concurrency="auto").cfg_hash(),
@@ -531,7 +531,7 @@ class TestMisc(unittest.TestCase):
 
 class TestGlossaryDeltas(unittest.TestCase):
     def setUp(self):
-        self.site = make_site(no_translate=["OpenClaw", "Kiwix", "dsh"])
+        self.site = make_site(no_translate=["AcmeBot", "Kiwix", "dsh"])
 
     def test_no_terms_no_findings(self):
         inj, inc = tf.glossary_deltas("plain text", "プレーンテキスト", self.site)
@@ -540,8 +540,8 @@ class TestGlossaryDeltas(unittest.TestCase):
     def test_injection_detected(self):
         inj, inc = tf.glossary_deltas(
             "ask your assistant to search",
-            "OpenClaw に検索を頼んでください", self.site)
-        self.assertEqual(inj, ["OpenClaw (0 -> 1)"])
+            "AcmeBot に検索を頼んでください", self.site)
+        self.assertEqual(inj, ["AcmeBot (0 -> 1)"])
         self.assertEqual(inc, [])
 
     def test_increase_is_warning_not_injection(self):
@@ -560,7 +560,7 @@ class TestGlossaryDeltas(unittest.TestCase):
 
     def test_verify_structure_fails_on_injection(self):
         problems = tf.verify_structure(
-            "<p>ask your assistant</p>", "<p>OpenClaw に頼む</p>", "ja", self.site)
+            "<p>ask your assistant</p>", "<p>AcmeBot に頼む</p>", "ja", self.site)
         self.assertTrue(any("glossary term injected" in p for p in problems))
 
     def test_verify_structure_allows_increase(self):
@@ -587,20 +587,20 @@ class TestGlossaryPromptScoping(unittest.TestCase):
     """The 2026-09-07 fix: no_translate is site-wide, but a segment's prompt
     must only carry the terms that ACTUALLY OCCUR in that segment's own
     source text -- sending the whole list regardless of relevance is what let
-    Hy-MT2 (a pure-MT model) invent "OpenClaw" in German prose for a page
+    Hy-MT2 (a pure-MT model) invent "AcmeBot" in German prose for a page
     that never mentions it (glossary_deltas caught it: 0 -> 1). Scoping the
     prompt removes the temptation instead of only detecting it after the
     fact."""
 
     def setUp(self):
-        self.site = make_site(no_translate=["OpenClaw", "CrucibleForge", "DisPatch"])
+        self.site = make_site(no_translate=["AcmeBot", "CrucibleForge", "AcmeChat"])
         self.tr = tf.Translator(self.site, rig=None)
 
     def test_terms_for_only_returns_terms_present_in_text(self):
         text = "CrucibleForge benchmarks local models."
         terms = self.tr._terms_for(text)
         self.assertIn("CrucibleForge", terms)
-        self.assertNotIn("OpenClaw", terms)
+        self.assertNotIn("AcmeBot", terms)
         self.assertNotIn("DisPatch", terms)
 
     def test_terms_for_empty_when_no_terms_present(self):
@@ -611,36 +611,36 @@ class TestGlossaryPromptScoping(unittest.TestCase):
         self.assertEqual(self.tr._terms_for(None), "")
 
     def test_body_prompt_hunyuan_omits_absent_terms(self):
-        site = make_site(prompt_template="hunyuan-mt", no_translate=["OpenClaw"],
+        site = make_site(prompt_template="hunyuan-mt", no_translate=["AcmeBot"],
                          lang_names={"de": "German"})
         tr = tf.Translator(site, rig=None)
         chunk = "<p>CrucibleForge is a benchmark tool.</p>"
         p = tr.body_prompt("de", chunk)
-        self.assertNotIn("OpenClaw", p)
+        self.assertNotIn("AcmeBot", p)
 
     def test_body_prompt_instruct_includes_only_present_terms(self):
         site = make_site(prompt_template="instruct",
-                         no_translate=["OpenClaw", "CrucibleForge"],
+                         no_translate=["AcmeBot", "CrucibleForge"],
                          lang_names={"de": "German"})
         tr = tf.Translator(site, rig=None)
         chunk = "<p>CrucibleForge is a benchmark tool.</p>"
         p = tr.body_prompt("de", chunk)
         self.assertIn("CrucibleForge", p)
-        self.assertNotIn("OpenClaw", p)
+        self.assertNotIn("AcmeBot", p)
 
     def test_fm_prompt_omits_absent_terms(self):
-        site = make_site(prompt_template="instruct", no_translate=["OpenClaw"],
+        site = make_site(prompt_template="instruct", no_translate=["AcmeBot"],
                          lang_names={"de": "German"})
         tr = tf.Translator(site, rig=None)
         p = tr.fm_prompt(["title"], "de", "title: A CrucibleForge deep dive")
-        self.assertNotIn("OpenClaw", p)
+        self.assertNotIn("AcmeBot", p)
 
     def test_text_prompt_omits_absent_terms(self):
-        site = make_site(prompt_template="hunyuan-mt", no_translate=["OpenClaw"],
+        site = make_site(prompt_template="hunyuan-mt", no_translate=["AcmeBot"],
                          lang_names={"de": "German"})
         tr = tf.Translator(site, rig=None)
         p = tr.text_prompt("de", "CrucibleForge runs benchmarks.")
-        self.assertNotIn("OpenClaw", p)
+        self.assertNotIn("AcmeBot", p)
 
 
 # ------------------------------------------------------------- exit codes
@@ -1457,10 +1457,10 @@ class TestTranslateTextPrompt(unittest.TestCase):
     def test_terms_and_style_are_included_in_both_templates(self):
         for template in ("hunyuan-mt", "instruct"):
             site = make_site(prompt_template=template, lang_names={"ja": "Japanese"},
-                             no_translate=["OpenClaw"], style={"ja": "polite desu/masu"})
+                             no_translate=["AcmeBot"], style={"ja": "polite desu/masu"})
             tr = tf.Translator(site, rig=None)
-            p = tr.text_prompt("ja", "Ask OpenClaw for help")
-            self.assertIn("OpenClaw", p, template)
+            p = tr.text_prompt("ja", "Ask AcmeBot for help")
+            self.assertIn("AcmeBot", p, template)
             self.assertIn("polite desu/masu", p, template)
 
     def test_translate_text_returns_stripped_reply(self):
@@ -1943,7 +1943,7 @@ class ScriptedTranslator:
 
 def _bleed_site(**over):
     kw = dict(link_dirs=[], languages=["zh"], lang_names={"zh": "Chinese"},
-              no_translate=["DeepSeek", "OpenClaw"], temperature=0.7)
+              no_translate=["DeepSeek", "AcmeBot"], temperature=0.7)
     kw.update(over)
     return make_site(**kw)
 
@@ -1985,7 +1985,7 @@ class TestTranslateWithRecovery(unittest.TestCase):
             _bleed_site(), [(BLED, [BLEED_PROBLEM]), (CLEAN, [])])
         self.assertEqual(seen[0]["exclude_terms"], ())
         self.assertIn("DeepSeek", seen[1]["exclude_terms"])
-        self.assertNotIn("OpenClaw", seen[1]["exclude_terms"],
+        self.assertNotIn("AcmeBot", seen[1]["exclude_terms"],
                          "only the term that actually bled is dropped")
 
     def test_a_term_used_by_the_source_is_never_dropped(self):
@@ -2099,7 +2099,7 @@ class TestTranslateWithRecovery(unittest.TestCase):
         site = _bleed_site()
         _run_recovery(site, [(BLED, [BLEED_PROBLEM]), (CLEAN, [])])
         self.assertEqual(site.temperature, 0.7)
-        self.assertEqual(site.no_translate, ["DeepSeek", "OpenClaw"])
+        self.assertEqual(site.no_translate, ["DeepSeek", "AcmeBot"])
         self.assertNotIn("seed", site.extra_params)
 
     def test_glossary_problems_filter(self):
@@ -2113,11 +2113,11 @@ class TestExcludeTermsInPrompt(unittest.TestCase):
     def test_excluded_term_is_not_offered_to_the_model(self):
         site = _bleed_site()
         tr = tf.Translator(site, None)
-        text = "<p>DeepSeek and OpenClaw.</p>"
+        text = "<p>DeepSeek and AcmeBot.</p>"
         self.assertIn("DeepSeek", tr._terms_for(text))
         tr.exclude_terms = ("DeepSeek",)
         self.assertNotIn("DeepSeek", tr._terms_for(text))
-        self.assertIn("OpenClaw", tr._terms_for(text))
+        self.assertIn("AcmeBot", tr._terms_for(text))
 
     def test_default_exclude_is_empty(self):
         self.assertEqual(tf.Translator(_bleed_site(), None).exclude_terms, ())

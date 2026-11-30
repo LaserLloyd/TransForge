@@ -124,7 +124,7 @@ class ReviewHarness(unittest.TestCase):
 
         self.site = tf.SiteConfig("t", {}, {
             "root": root, "content_dirs": ["content"], "languages": ["ja"],
-            "no_translate": ["OpenClaw"], "translate_fields": [],
+            "no_translate": ["AcmeBot"], "translate_fields": [],
         })
         self.sites = {"t": self.site}
 
@@ -459,7 +459,7 @@ class TestCmdReview(ReviewHarness):
     def test_glossary_injection_rejected(self):
         parts, _, _ = rv.extract_sections(JA_DOC, rv.REVIEW_DEFAULT_SECTIONS)
         reply = dict(parts)
-        reply["plain"] = "OpenClaw が入った説明。"      # term absent from source
+        reply["plain"] = "AcmeBot が入った説明。"      # term absent from source
         FakeClient.next_reply = json.dumps(reply, ensure_ascii=False, default=str)
         before = self.read(self.out_rel)
         self.assertEqual(self.run_review(), 1)

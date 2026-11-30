@@ -408,7 +408,7 @@ class TestInlineSvgLabels(unittest.TestCase):
 
 class TestNameInAnotherSpellingIsNotAnInjection(unittest.TestCase):
     def site(self):
-        return plain_site(no_translate=["Acme Tools", "OpenClaw"])
+        return plain_site(no_translate=["Acme Tools", "AcmeBot"])
 
     def test_keyword_spelling_counts_as_the_name(self):
         src = "keywords:\n- widget acmetools\n\n<p>See example.org/AcmeTools/Widget.</p>"
@@ -417,8 +417,8 @@ class TestNameInAnotherSpellingIsNotAnInjection(unittest.TestCase):
 
     def test_a_name_the_page_never_mentions_is_still_an_injection(self):
         src = "<p>The gateway restarts by itself.</p>"
-        out = "<p>OpenClaw 会自行重启。</p>"
-        self.assertEqual(tf.glossary_deltas(src, out, self.site())[0], ["OpenClaw (0 -> 1)"])
+        out = "<p>AcmeBot 会自行重启。</p>"
+        self.assertEqual(tf.glossary_deltas(src, out, self.site())[0], ["AcmeBot (0 -> 1)"])
 
 
 # -------------------------------------------------------------------- numbers

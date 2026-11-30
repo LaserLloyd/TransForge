@@ -5,6 +5,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
 
 ## Unreleased
 
+### Security
+- The structure check now fails a translation that has more inline event
+  handlers (`onclick=` ...), `javascript:` URLs, `srcdoc` attributes,
+  `<iframe>`, `<object>` or `<embed>` than its English source (Markdown passes
+  raw HTML through, so the build would otherwise publish them). Content the
+  English already has is untouched.
+
 ### Fixed (after the first live run of "English leads")
 - A copy's frontmatter text in fields outside `translate_fields` is kept by
   every run (it was replaced by the English page's); an English change to such

@@ -1262,7 +1262,7 @@ class Translator:
         verify_structure uses to police the output, see _term_re below).
         Sending the WHOLE no_translate list on every call, regardless of
         whether a term appears on the page, is what let Hy-MT2 (a pure-MT
-        model that treats every context token as material) invent "OpenClaw"
+        model that treats every context token as material) invent "AcmeBot"
         in German prose for a page that never mentions it -- confirmed 2026-09-07
         via glossary_deltas() on the failing run (0 -> 1). Scoping to
         page-actual terms removes the temptation and shrinks the prompt."""
@@ -2380,7 +2380,7 @@ def term_on_page(term, text):
 
 def glossary_deltas(src, out, site):
     """(injected, increased): no_translate terms the model INJECTED (present in
-    the output, absent from the source — the Hy-MT2 'OpenClaw' bleed class) vs
+    the output, absent from the source — the Hy-MT2 'AcmeBot' bleed class) vs
     merely used more often (usually legit: CJK swaps a pronoun for the noun)."""
     injected, increased = [], []
     for term in site.no_translate:
