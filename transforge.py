@@ -3270,6 +3270,31 @@ def raw_block_deltas(src, out):
     return bad
 
 
+ACTIVE_CONTENT_PATTERNS = (
+    ("inline event handler", r"<[a-zA-Z][^>]*\son[a-z]+\s*="),
+    ("javascript: URL", r"""\b(?:href|src|action|formaction)\s*=\s*["']?\s*javascript:"""),
+    ("srcdoc attribute", r"<[a-zA-Z][^>]*\ssrcdoc\s*="),
+    ("<iframe>", r"<iframe\b"),
+    ("<object>", r"<object\b"),
+    ("<embed>", r"<embed\b"),
+)
+
+
+def active_content_deltas(src, out):
+    """[(name, in the English, in the translation)] for active content the
+    translation has more of than its English: inline event handlers,
+    javascript: URLs, srcdoc, <iframe>, <object>, <embed>. Tag counts can
+    match while a model adds an `onclick`, so these are counted on their own;
+    Markdown passes raw HTML through, so the build would publish them."""
+    deltas = []
+    for name, pat in ACTIVE_CONTENT_PATTERNS:
+        rx = re.compile(pat, re.I)
+        a, b = len(rx.findall(src)), len(rx.findall(out))
+        if b > a:
+            deltas.append((f"active content: {name} not in the English", a, b))
+    return deltas
+
+
 def structure_deltas(src, out):
     """[(name, expected, got)] for every marker whose count changed, HTML and
     Markdown both. Empty list == structurally faithful.
@@ -3299,6 +3324,7 @@ def structure_deltas(src, out):
     if nsfw_introduced(src, out):
         deltas.append(("the word NSFW (not in the English)", 0,
                        len(NSFW_RE.findall(out))))
+    deltas += active_content_deltas(src, out)
     deltas += md_code_deltas(src, out)
     deltas += html_shape_deltas(src, out)
     deltas += html_balance_deltas(src, out)

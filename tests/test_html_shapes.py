@@ -91,5 +91,33 @@ class HtmlShapes(unittest.TestCase):
         self.assertTrue(any("html tag/attribute shapes" in p for p in problems))
 
 
+class ActiveContent(unittest.TestCase):
+    """A translation may not add handlers/javascript:/srcdoc/iframe/object/embed the English lacks."""
+    EN = '<p class="a">Hello</p>\n<img src="/a.png" alt="x">\n'
+
+    def names(self, src, out):
+        return [d[0] for d in tf.structure_deltas(src, out)]
+
+    def test_added_active_content_fails(self):
+        cases = [
+            ('<p class="a" onclick="x()">', self.EN.replace('<p class="a">', '<p class="a" onclick="x()">')),
+            ("onerror", self.EN.replace('alt="x"', 'alt="x" onerror="x()"')),
+            ("javascript", self.EN.replace("Hello", '<a href="javascript:x()">Hello</a>')),
+            ("srcdoc", self.EN + '<iframe srcdoc="<b>"></iframe>\n'),
+            ("object", self.EN + '<object data="x"></object>\n'),
+            ("embed", self.EN + '<embed src="x">\n'),
+        ]
+        for label, out in cases:
+            self.assertTrue(any(n.startswith("active content") for n in self.names(self.EN, out)), label)
+
+    def test_same_active_content_in_the_english_passes(self):
+        src = '<p onclick="go()">Hello</p>\n<iframe src="/v"></iframe>\n'
+        out = '<p onclick="go()">Hallo</p>\n<iframe src="/v"></iframe>\n'
+        self.assertEqual([n for n in self.names(src, out) if n.startswith("active content")], [])
+
+    def test_plain_translation_passes(self):
+        self.assertEqual(self.names(self.EN, self.EN.replace("Hello", "Bonjour")), [])
+
+
 if __name__ == "__main__":
     unittest.main()
