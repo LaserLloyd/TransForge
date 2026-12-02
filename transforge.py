@@ -4371,11 +4371,13 @@ SITE_BUSY = 6     # same code as "rig leased": nothing is wrong, try again later
 class site_lock:
     """One writer per site. `run`, `repair`, `baseline`, `accept` and `review`
     all load the manifest, work for a while and save it whole: two of them at
-    once (an hourly timer slot and a hand-started catch-up) would each save
-    over the other's entries, and a page whose entry is lost reads as
-    hand-edited from then on. Non-blocking: the second one stands down with
-    SITE_BUSY. Advisory flock on POSIX; on a platform without fcntl there is
-    no lock (as before)."""
+    once (a scheduled run and a hand-started one) would each save over the
+    other's entries, and a page whose entry is lost reads as hand-edited from
+    then on. Non-blocking: the second one stands down with SITE_BUSY.
+    Advisory flock on POSIX. A platform without fcntl (native Windows) has
+    no lock: the command says so once and carries on."""
+
+    _warned = False
 
     def __init__(self, site_name):
         self.path = os.path.join(STATE_DIR, f"{site_name}.lock")
@@ -4385,6 +4387,11 @@ class site_lock:
         try:
             import fcntl
         except ImportError:
+            if not site_lock._warned:
+                site_lock._warned = True
+                print("warning: no site lock on this platform (no fcntl); do not "
+                      "start two transforge commands on the same site at once",
+                      file=sys.stderr)
             return self
         os.makedirs(STATE_DIR, exist_ok=True)
         self.fh = open(self.path, "a+")

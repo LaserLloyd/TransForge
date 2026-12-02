@@ -208,6 +208,8 @@ class TestTimeBudget(_Run):
 
 
 class TestOneWriterPerSite(_Run):
+    @unittest.skipIf(os.name == "nt", "native Windows has no fcntl: the site lock "
+                     "does not exist there (README, 'one writer per site')")
     def test_second_holder_stands_down_with_the_deferred_code(self):
         with tf.site_lock("t"):
             with self.assertRaises(SystemExit) as cm:
@@ -218,6 +220,20 @@ class TestOneWriterPerSite(_Run):
             self.assertEqual(cm.exception.code, 6)
         with tf.site_lock("t"):                   # released: free again
             pass
+
+    def test_without_fcntl_the_command_warns_once_and_carries_on(self):
+        import contextlib
+        import io
+        import sys
+        from unittest import mock
+        err = io.StringIO()
+        with mock.patch.dict(sys.modules, {"fcntl": None}), \
+                mock.patch.object(tf.site_lock, "_warned", False), \
+                contextlib.redirect_stderr(err):
+            with tf.site_lock("t"):
+                with tf.site_lock("t"):           # no lock: a second one enters too
+                    pass
+        self.assertEqual(err.getvalue().count("no site lock on this platform"), 1)
 
 
 # ------------------------------------------------------------------ baseline
