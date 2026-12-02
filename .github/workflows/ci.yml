@@ -62,8 +62,8 @@ jobs:
         run: python3 -m unittest discover -s tests
 
   unittest-windows:
-    # Windows is the reference platform for the maintainer's rig, so it gets its
-    # own job. Same command as above; the suite is platform-aware (path
+    # Windows is a supported platform, so it gets its own job. Same command as
+    # above; the suite is platform-aware (path
     # separators, POSIX file modes) rather than skipped.
     needs: privacy
     runs-on: windows-latest
