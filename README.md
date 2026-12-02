@@ -9,7 +9,7 @@
 
 <sub>Terminal renderings of a real run against a three-page example site; no model server was contacted.</sub>
 
-Config-driven website translator that runs entirely on your own local LLM server — no cloud APIs, no per-word cost. Content-hash manifests translate only what changed, structural verification catches broken output, writes are atomic, and hand-edited translations are never overwritten.
+Config-driven website translator that runs on your own local LLM server — no per-word cost (an OpenAI-compatible cloud API is an opt-in backend). Content-hash manifests translate only what changed, structural verification catches broken output, writes are atomic, and hand-edited translations are never overwritten.
 
 It talks to a StudioForge/llama.cpp server (e.g. `http://localhost:1234`),
 discovers English source pages in a site tree, decides which language siblings
@@ -28,7 +28,7 @@ your LLM server (the StudioForge gateway `/v1`, for example `http://localhost:12
 
 | Port | What |
 |---|---|
-| none | TransForge opens no port of its own. It only makes outbound calls to the LLM server (default `http://127.0.0.1:1234/v1`, the StudioForge **gateway**; the panel on :8080 does not serve `/v1`). |
+| none | TransForge opens no port of its own. It only makes outbound calls to the LLM server (default `endpoint = "http://localhost:1234"`, the StudioForge **gateway**, which serves `/v1`; the panel on :8080 does not). |
 
 From a container, reach the host's server at `host.docker.internal`; it must listen on an address the container can reach.
 
@@ -370,6 +370,11 @@ translate_fields = ["title", "excerpt"]
 | `max_tokens_body_retry` | `24000` | Budget on a body-chunk retry |
 | `max_chunk_chars` | `12000` | Chunk size ceiling before a body is split further |
 | `extra_params` | `{}` | Merged verbatim into the completion payload |
+| `api_key` / `api_key_env` | `""` | The server key, or the name of the environment variable holding it (see "Warmup, concurrency, leases"); prefer the variable |
+| `retry_on_verify_fail` | `2` | Same-model retries of a translation that fails verification, before the fallback model |
+| `fallback_model` | `""` | Model tried once after those retries (`""` = none); `studioforge` backend only |
+| `fallback_prompt_template` | `"instruct"` | Prompt template for `fallback_model` |
+| `openai_fallback_model` | `""` | The fallback for `backend = "openai"` |
 
 Site keys (only meaningful per-site):
 
@@ -377,7 +382,9 @@ Site keys (only meaningful per-site):
 |---|---|
 | `root` | Site tree root (`~` expanded) |
 | `content_dirs` | Directories scanned for sources, relative to `root`. Not recursive |
-| `pages_dir` | Where standalone pages live; used when resolving bare `/dir/` links |
+| `pages_dir` | Where standalone pages live; used when resolving bare `/dir/` links (default `content/pages`) |
+| `built_root` | Where the site's built pages are (default `root`); decides frontmatter link prefixes (see "Structural verification") |
+| `catalogs` / `catalog_index` | String catalogs, inline or in a site-owned TOML file (see "String catalogs") |
 | `languages` | Target language codes; each source gets one sibling per code |
 | `lang_names` | Code → language name used in the prompt (`ja = "Japanese"`). Optional for the built-in table (ja zh es pt ar fr de it ko ru nl uk id vi tr); a listed language in neither is a config error |
 | `link_dirs` | URL path segments treated as internal links (`projects`, `about`, …) |
@@ -562,20 +569,22 @@ before being overwritten.
 
 ```
 transforge status [--site X | --all] [-v]     per-language state table (offline: never contacts the rig)
-transforge plan   [--site X] [--langs ..] [--files ..] [--force]
+transforge plan   [--site X] [--langs ..] [--files ..] [--force] [--follow-english]
 transforge run    [--site X] [--langs ..] [--files ..] [--force] [--dry-run]
                   [--workers N] [--no-warmup] [--limit N] [--follow-english]
+                  [--stop-after SECONDS]
 transforge single FILE --lang L [--out PATH] [--site X] [--no-warmup]
 transforge text   [TEXT] --to LANG [--from LANG] [--model ID] [--json]
                   [--site X] [--no-warmup]     plain text from TEXT or stdin
 transforge accept [--site X] [--langs ..] [--files ..] [--all]
 transforge baseline [--site X] [--from DIR ..] [--untracked-from DIR] [--adopt-updated] [--dry-run]
                                               record section baselines (manifest only)
-transforge repair [--site X] [--langs ..] [--files ..] [--hand] [--dry-run]
+transforge repair [--site X] [--langs ..] [--files ..] [--hand] [--links] [--dry-run]
+                  [--workers N] [--no-warmup] [--limit N] [--stop-after SECONDS]
                                               re-translate only the parts that lost a number
 transforge verify [--site X]                  re-run structural checks on outputs
 transforge warmup [--site X]                  load the model on a sane plan
-transforge models                             rig models, with loaded plans (the command that checks the rig)
+transforge models [--site X]                  rig models, with loaded plans (the command that checks the rig)
 transforge report [--append FILE]             one-shot text report (cron-friendly)
 transforge config [--site X]                  resolved config + cfg_hash
 transforge init [--force]                     write a starter config.toml
@@ -690,7 +699,8 @@ file and leaves the old sibling in place. Checks: no `no_translate` term
 injected that the source lacks; equal counts of h2/h3
 headings, `<svg>`/`</svg>`, `<pre><code>`/`</code></pre>`, `<code>`, tables,
 figures, `<img>`, `href="`, `src="`, `d="`, `<text>`; internal-link accounting;
-target-script presence (CJK for ja/zh, Arabic for ar, Hangul for ko); and an
+target-script presence (CJK for ja/zh, Arabic for ar, Hangul for ko, Cyrillic
+for ru/uk; a cheap echo guard for the Latin-script vi, id and tr); and an
 output-size floor of `max(200, 0.35 × source)` characters. Also: equal counts
 of block-level tags (`<p>`, `<li>`, `<td>` … — a chunk returned with every tag
 stripped fails; inline emphasis is not counted) and of Markdown headings; link
@@ -726,7 +736,9 @@ A `no_translate` name counts as injected only when the English page does not
 carry it in any spelling ("acmetools" for "Acme Tools").
 
 One writing command per site at a time (`run`, `repair`, `baseline`, `accept`,
-`review`): a second one stands down with exit 6.
+`review`): a second one stands down with exit 6. The lock is an advisory
+`flock`, so it applies on Linux, macOS and in the container; on native Windows
+there is no lock.
 
 `run --stop-after SECONDS` (also `repair`) is for timer slots: no new page is
 started after that many seconds, pages in flight finish, the GPU lease is
@@ -776,8 +788,8 @@ strings:
   their names back afterwards, so a model cannot translate a placeholder name.
 - Each string is verified: `{placeholders}`, link targets and URLs, HTML tag
   names and digit runs must survive (Arabic-Indic and full-width digits count),
-  no new lines, a sane length, and the target script for ja/zh/ar/ko when the
-  English has at least three words. A failing string is retried at a lower
+  no new lines, a sane length, and the target script for ja/zh/ar/ko/ru/uk (the
+  echo guard for vi/id/tr) when the English has at least three words. A failing string is retried at a lower
   temperature; one that still fails gets an entry with `failed: <reason>` and
   no `text` (the site shows English for it), the run exits 1, and that string
   is not sent again until its English changes or `run --force --files <source>`
@@ -804,7 +816,8 @@ current English text, else show the English".
 
 ## Optional review stage
 
-Translation is always local. `transforge review` is a separate, **opt-in**
+Translation runs on the configured backend (the local server unless you set
+`backend = "openai"`). `transforge review` is a separate, **opt-in**
 second pass that sends only the high-visibility part of each translated page —
 the summary frontmatter fields and the body intro through the first `tl;dr`
 callout — to an OpenAI-compatible API for correction. Everything below the fold

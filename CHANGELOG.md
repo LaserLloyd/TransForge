@@ -3,7 +3,7 @@
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [SemVer](https://semver.org/) (pre-1.0: minor bumps may change behaviour).
 
-## Unreleased
+## 0.4.0 — 2026-12-02
 
 ### Security
 - The structure check now fails a translation that has more inline event
@@ -43,9 +43,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
   every `<h2>` section, every block inside it and every translated frontmatter
   field. A STALE page re-translates only the parts whose English changed and
   keeps the rest byte for byte; a change that needs no model call (a date, a
-  non-translated field) is written without the rig. Measured on the live site
-  2026-11-26: the 85 out-of-date pairs with a baseline need 161 k English
-  characters translated instead of 1.37 M.
+  non-translated field) is written without the rig. On a real site the
+  out-of-date pairs with a baseline needed about an eighth of the English
+  characters a whole-page re-translation would send.
 - `follow_english = true` / `run --follow-english` (default off): hand-edited
   siblings whose English changed (EDITED+STALE) follow it part by part, keeping
   the hand-corrected parts whose English did not change (`FOLLOW(EDITED+STALE)`;
@@ -100,8 +100,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
   (`catalog_index`). `run`/`plan`/`status`/`report` include them; per-string
   verification of placeholders, links, URLs, tags and digits. Placeholders are
   sent as numbered stand-ins (`{0}`) and named again afterwards: Hy-MT2
-  translated the names (`{funded}` -> `{Financiado}`) in 47 of 3871 strings on
-  the first real run. A string that still fails verification is recorded
+  translated the names (`{funded}` -> `{Financiado}`) in about 1% of strings
+  on a first real run. A string that still fails verification is recorded
   (`failed:`, no text) and not re-sent every night; a changed English or
   `--force --files` retries it.
 - `TRANSFORGE_CONFIG` and `TRANSFORGE_STATE_DIR` override the config file and
@@ -110,9 +110,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
 ### Fixed
 - `verify_structure` now counts fenced Markdown block delimiters (bodies only,
   document level — never per chunk, where a block can straddle a boundary).
-  A lost fenced block used to pass the gate: on 2026-11-11 the infoforge `es`
-  sibling was written with an `OK` line while its EN ```text block had become
-  unfenced prose (fence 14 -> 12). A fence mismatch is a structure problem, so
+  A lost fenced block used to pass the gate: a sibling could be written with
+  an `OK` line while a fenced block of its English had become unfenced prose. A fence mismatch is a structure problem, so
   it takes the existing one-shot `fallback_model` rung rather than burning
   same-model re-rolls on a deterministic failure.
 
