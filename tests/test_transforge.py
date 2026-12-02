@@ -38,13 +38,6 @@ def write(path, text):
         f.write(text)
 
 
-def P(rel):
-    """A relative page path in the platform's native separator.  TransForge keys
-    its manifest and prints plans with os.path.join() output, so on Windows the
-    separator is a backslash; the tests compare against this, not a literal."""
-    return os.path.normpath(rel)
-
-
 POSIX_MODES = os.name != "nt"
 
 
@@ -442,9 +435,9 @@ class TestDiscovery(unittest.TestCase):
 
     def test_skips_language_siblings_and_non_pages(self):
         self.assertEqual(tf.discover_sources(self.site), [
-            P("content/projects/bar.html"),
-            P("content/projects/foo.md"),
-            P("content/pages/about.md"),
+            "content/projects/bar.html",
+            "content/projects/foo.md",
+            "content/pages/about.md",
         ])
 
     def test_missing_dir_is_skipped_silently(self):
@@ -752,7 +745,7 @@ class TestUnderRoot(unittest.TestCase):
     def test_normalize_files_rejects_prefix_sibling(self):
         site = make_site(root=ABS("a/site"))
         self.assertEqual(tf.normalize_files(site, [ABS("a/site/content/x.md")]),
-                         [P("content/x.md")])
+                         ["content/x.md"])
         other = ABS("a/site-backup/content/x.md")
         self.assertEqual(tf.normalize_files(site, [other]), [other])
 
@@ -1808,22 +1801,22 @@ class TestResolveFiles(unittest.TestCase):
 
     def test_relative_path(self):
         self.assertEqual(tf.resolve_files(self.site, ["content/projects/foo.md"]),
-                         [P("content/projects/foo.md")])
+                         ["content/projects/foo.md"])
 
     def test_absolute_path(self):
         p = os.path.join(self.root, "content/projects/foo.md")
-        self.assertEqual(tf.resolve_files(self.site, [p]), [P("content/projects/foo.md")])
+        self.assertEqual(tf.resolve_files(self.site, [p]), ["content/projects/foo.md"])
 
     def test_bare_slug(self):
-        self.assertEqual(tf.resolve_files(self.site, ["foo"]), [P("content/projects/foo.md")])
+        self.assertEqual(tf.resolve_files(self.site, ["foo"]), ["content/projects/foo.md"])
 
     def test_bare_filename(self):
-        self.assertEqual(tf.resolve_files(self.site, ["foo.md"]), [P("content/projects/foo.md")])
+        self.assertEqual(tf.resolve_files(self.site, ["foo.md"]), ["content/projects/foo.md"])
 
     def test_duplicates_collapse(self):
         self.assertEqual(
             tf.resolve_files(self.site, ["foo", "content/projects/foo.md"]),
-            [P("content/projects/foo.md")])
+            ["content/projects/foo.md"])
 
     def test_unmatched_exits_2(self):
         err = io.StringIO()
@@ -1874,7 +1867,7 @@ class TestResolveFiles(unittest.TestCase):
                          content_dirs=["content/projects", "content/pages"],
                          languages=["ja"], lang_names={"ja": "Japanese"})
         self.assertEqual(tf.resolve_files(site, ["content/pages/foo.md"]),
-                         [P("content/pages/foo.md")])
+                         ["content/pages/foo.md"])
 
     def test_plan_accepts_files_and_scopes_the_plan(self):
         """`plan --files` must actually filter, not accept-and-ignore."""
@@ -1888,8 +1881,8 @@ class TestResolveFiles(unittest.TestCase):
             with contextlib.redirect_stdout(out):
                 rc = tf.cmd_plan(args, {"t": self.site})
             self.assertEqual(rc, 0)
-            self.assertIn(P("content/projects/foo.md"), out.getvalue())
-            self.assertNotIn(P("content/projects/bar.md"), out.getvalue())
+            self.assertIn("content/projects/foo.md", out.getvalue())
+            self.assertNotIn("content/projects/bar.md", out.getvalue())
             self.assertIn("1 job(s)", out.getvalue())
 
     def test_plan_with_unmatched_files_exits_2_not_zero_jobs(self):

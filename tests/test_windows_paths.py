@@ -91,6 +91,25 @@ class TestFilesWindowsSpelling(es._EditedStaleSite):
         self.assertEqual([(j[0], j[1], j[2]) for j in jobs],
                          [(self.rel, "ja", "FORCE(EDITED+STALE)")])
 
+    def test_spellings_of_one_page_collapse_to_one_key(self):
+        specs = ["foo", win(self.rel), self.rel, os.path.join(self.root, win(self.rel))]
+        self.assertEqual(es.tf.resolve_files(self.site, specs), [self.rel])
+
+    def test_absolute_path_under_the_root_becomes_a_slash_key(self):
+        # what os.path.relpath gives on Windows is backslashed; the key is not
+        abs_win = os.path.join(self.root, win(self.rel))
+        self.assertEqual(es.tf.normalize_files(self.site, [abs_win]), [self.rel])
+
+    def test_plan_scoped_by_a_windows_spelling_prints_slashes(self):
+        import argparse
+        args = argparse.Namespace(site="t", langs=None, files=[win(self.rel)],
+                                  force=True)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            es.tf.cmd_plan(args, {"t": self.site})
+        self.assertIn(self.rel, out.getvalue())
+        self.assertNotIn("\\", out.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
