@@ -512,8 +512,7 @@ def cmd_review(args, sites):
             # never asked to prefix internal links with /<lang>/, so reviewer
             # output arrives unprefixed and verify_structure rightly rejects
             # it. Without this the whole review exits 1 on a defect the
-            # pipeline already knows how to fix -- the nightly translation
-            # job failed five nights running on exactly one such link.
+            # pipeline already knows how to fix.
             # Scoped to the reviewed sections so untouched regions still can't
             # move (the no-op splice check below).
             def _prefix(v):

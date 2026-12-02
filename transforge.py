@@ -657,10 +657,9 @@ def classify(site, manifest, rel_src, lang):
     # `attention`: this page was written with a number of its English still
     # missing (see _cmd_run). It is not current, whatever the hashes say.
     stale = src_sha != entry.get("src_sha") or bool(entry.get("attention"))
-    # Both at once is its own state, and it is the one that lied: returning
-    # EDITED here first meant the STALE branch below was never reached, so
-    # `status` reported 0 stale -- and the nightly scan "all current" -- for
-    # four days over 61 pairs that were hand-edited AND out of date.
+    # Both at once is its own state: returning EDITED here first would mean
+    # the STALE branch below is never reached, and `status` (and `report`)
+    # would call pairs current that are hand-edited AND out of date.
     if edited and stale:
         return "EDITED+STALE", src_sha
     if edited:
@@ -1541,7 +1540,7 @@ class Translator:
             # the exact spot that failed to parse. The old retry only said
             # "that was not valid JSON", which is the one thing a translation
             # model cannot act on -- so the page died on the second identical
-            # failure (2026-11-06: the `ar` and `pt` siblings of two pages).
+            # failure.
             window = raw[max(0, e.pos - 200):e.pos + 200]
             data = self.rig.chat(
                 [{"role": "system", "content": sys_prompt},
@@ -1677,9 +1676,8 @@ class Translator:
                     out.append(c2)
                     continue
                 # last resort: pack whole blocks. (Packing bare blank-line
-                # paragraphs cut a <figure><pre> in two: both halves reached
-                # the model unbalanced and it "closed" them, three languages,
-                # every night.)
+                # paragraphs can cut a <figure><pre> in two: both halves reach
+                # the model unbalanced and it "closes" them.)
                 cur, size = [], 0
                 for para in text_blocks(c2):
                     if size + len(para) > self.site.max_chunk_chars and cur:
@@ -1699,9 +1697,8 @@ class Translator:
         STRUCTURE_CHECKS markers. Anything else the model dropped or invented --
         inline <code> spans above all -- therefore had no retry at all: the
         first bad sample propagated straight to a hard document failure. That is
-        what failed the nightly translation job for es and zh on three consecutive
-        nights on the same code-dense article, with a DIFFERENT count each night
-        (es 46->49 then 46->48, zh 46->45 twice) -- i.e. recoverable model
+        how a code-dense article can fail run after run with a DIFFERENT count
+        each time (46->49, then 46->48) -- i.e. recoverable model
         nondeterminism reported as a permanent error. Retrying on the same
         markers the document is judged by closes that gap; a chunk that still
         will not come back faithful after three attempts is still a hard error.
@@ -2037,10 +2034,9 @@ def count(text, pat):
 #
 # Asking the model to "copy code byte-for-byte" was not enough. Hy-MT2 treats
 # <code> as a semantic hint and PROPAGATES it: give it a chunk containing
-# <code>bench-llm</code> once plus the bare word bench-llm three more times in
+# <code>md-split</code> once plus the bare word md-split three more times in
 # prose, and it marks up the prose repeats too (inline code 3 -> 5). That is a
-# stable bias, not sampling noise -- it survived every retry -- and it is what
-# failed the nightly translation job for es and zh three nights running. It cannot
+# stable bias, not sampling noise -- it survives every retry. It cannot
 # be prompted away on a pure-MT model whose instruction surface is one line.
 # A placeholder the model cannot interpret removes the temptation entirely and
 # makes the code-span count structurally guaranteed instead of merely checked.
@@ -2059,14 +2055,14 @@ def count(text, pat):
 # inside a <code> element cannot be masked a second time inside its
 # placeholder's body (which would nest placeholders and break the restore).
 #
-# Opaque since 2026-11-27, for three things the model was still shown:
-#   * <style> and <script> blocks: a repair run "localised" the numbers of a
+# Also opaque, because the model must not see them:
+#   * <style> and <script> blocks: a model may "localise" the numbers of a
 #     style block (margin:1,5rem), which is invalid CSS;
 #   * fenced code (``` ... ```): commands and config are code whatever the
-#     markup, and a fence the model reflowed or dropped left its "# comment"
+#     markup, and a fence the model reflows or drops leaves its "# comment"
 #     lines standing as headings;
-#   * an inline <svg>: a diagram with 41 <text> labels sent as one piece came
-#     back with 39. Its labels are translated one by one instead
+#   * an inline <svg>: a diagram with many <text> labels sent as one piece can
+#     come back with some missing. Its labels are translated one by one instead
 #     (Translator.translate_svg) and the drawing is put back whole.
 CODE_SPAN_RE = re.compile(
     r"<(?:style|script)\b[^>]*>.*?</(?:style|script)>"   # opaque block
@@ -2100,11 +2096,10 @@ def subdivide_block(text):
     or (None, None) when it genuinely cannot be cut.
 
     Blank lines first, which is how the body is normally structured. But a
-    <ul> is ONE blank-line block no matter how long, and on this site that is
-    exactly where the code spans cluster -- the article that broke the nightly
-    has a six-item gotchas list carrying six <code> spans and no blank line
-    anywhere inside it, so blank-line splitting alone left it indivisible and
-    it failed hard. So fall back to item/row/paragraph boundaries, splitting
+    <ul> is ONE blank-line block no matter how long, and that is often
+    exactly where the code spans cluster -- for example a six-item list
+    carrying six <code> spans and no blank line anywhere inside it, which
+    blank-line splitting alone leaves indivisible. So fall back to item/row/paragraph boundaries, splitting
     AFTER the closing tag so every part stays a whole item. Those parts rejoin
     on a single newline, never a blank line: a blank line inside a raw <ul>
     ends the HTML block for the site's markdown renderer.
@@ -2145,12 +2140,12 @@ def mask_code_spans(text):
 
     An INLINE span (HTML <code> or a Markdown `backtick` span) keeps its literal
     text inside the placeholder; a <pre> block does not. That asymmetry is
-    deliberate and was measured. A purely opaque token is semantically empty,
-    and an MT model paraphrasing a sentence simply drops it -- Hy-MT2 turned
-    "The tool is 1,660 lines of Python called <code>bench-llm</code>" into
-    "consta de 1,660 lineas de codigo Python", losing the name and the span with
-    it (inline code 1 -> 0), while the two opaque placeholders in the same
-    paragraph that sat next to content it cared about survived. Leaving the text
+    deliberate. A purely opaque token is semantically empty, and an MT model
+    paraphrasing a sentence simply drops it: "The parser is 900 lines of Python
+    called <code>md-split</code>" can come back as "consta de 900 lineas de
+    codigo Python", losing the name and the span with it (inline code 1 -> 0),
+    while opaque placeholders next to content the model cares about survive.
+    Leaving the text
     visible gives the model something it will not throw away, and because
     restore pastes the ORIGINAL span back by index, anything it does to that
     visible copy is discarded. <pre> blocks stay opaque: they were never the
@@ -2183,17 +2178,15 @@ def restore_code_spans(text, spans):
 
 # --------------------------------------------------------------------- links
 # A URL is not prose. The model is told never to touch one, but a COUNT cannot
-# tell `guide` from `guise`: on 2026-11-11 a sweep emitted
-# "deepseek-running-locally-a-4-step-guise-..." and "how-to-have-an-llM-..."
-# while every href count still matched, and three publish attempts died on the
-# resulting 404 (ALERT FINDINGS 4, 15, 22, 23). So targets are COPIED from the
-# source by position. Reordering two links would pair the wrong target, but a
-# reorder keeps the count and the model has no reason to reorder anchors; a
-# mangled target is the real, measured failure.
-# Markdown links are addresses too. Until 2026-11-27 only href/src attributes
-# were covered, and a page written in Markdown got
-# "/projects/managing-my-wewebsites-…" (English: "…my-websites-…") published
-# to its copy: nothing counted, restored or compared `[text](address)`.
+# tell `guide` from `guise`: a model can emit "a-4-step-guise-..." or
+# "how-to-set-up-an-llM-..." while every href count still matches, and the
+# copy then links to a 404. So targets are COPIED from the source by position.
+# Reordering two links would pair the wrong target, but a reorder keeps the
+# count and the model has no reason to reorder anchors; a mangled target is
+# the failure that happens.
+# Markdown links are addresses too: `[text](address)` is counted, restored and
+# compared like href/src, or a Markdown page could publish
+# "/projects/managing-my-wewebsites-…" (English: "…my-websites-…").
 ATTR_TARGET_RE = re.compile(r'\b(href|src)="([^"]*)"|(\]\()([^()\s]+)')
 LINK_OPEN = r'(href="|\]\()'          # an HTML or a Markdown link, up to its address
 # (a host with a dot in it: "http://-Adressen" and "http://&lt;host&gt;" in a
@@ -2298,9 +2291,9 @@ def _translation_exists(site, link_dir, slug, lang, as_written=False):
     build an article somewhere else than its file suggests (filed under a
     section and built at /<lang>/<section>/docs/<slug>/, with a redirect at
     the old address only in the languages that ever had one): then the copy
-    exists in every language and the address in some. On 2026-11-27 a
-    prefix written into five About pages' frontmatter was a dead link. So
-    there the built tree decides when it knows the page:
+    exists in every language and the address in some, and a language
+    prefix written into such a page's frontmatter is a dead link. So there
+    the built tree decides when it knows the page:
 
       * the page is in the built tree at that address -> yes;
       * it is not, although the English address has been built since the
@@ -2399,12 +2392,11 @@ def glossary_deltas(src, out, site):
 
 
 # ------------------------------------------------------------------- numbers
-# A number is a fact, and on a benchmark site it is THE fact: "21.7 at $0.32"
-# must read 21.7 and 0.32 in every language. Nothing counted them until
-# 2026-11-26; a read of the corpus that night found siblings that had dropped
-# "51 explicit requests", turned "93 of 100" into "93% accuracy", changed
-# "4,181 lines" to "4.188" and converted "96 °F" into "35 °C" -- every
-# structure check still green.
+# A number is a fact, and on a results page it is THE fact: "21.7 at $0.32"
+# must read 21.7 and 0.32 in every language. A model can drop "51 explicit
+# requests", turn "93 of 100" into "93% accuracy", change "4,181 lines" to
+# "4.188" or convert "96 °F" into "35 °C" while every structure check stays
+# green.
 #
 # The check asks one question per number of the English PROSE: does the
 # translation carry the same VALUE somewhere? Values, not digit strings, so a
@@ -2705,9 +2697,9 @@ def section_sha(text):
 # Inside a section whose English changed, the unit is a BLOCK: blank-line
 # separated text, merged while a <pre>, a fence, a table, a list, a figure, an
 # <svg> or a <div> is still open (so a block is never half a code listing).
-# Blocks align between English and sibling in 96% of the site's pairs
-# (2026-11-26 corpus), and 40% of its pages have no <h2> at all -- for those
-# the section is the whole page, so the block is what keeps a hand fix.
+# Blocks align between English and sibling in nearly every pair, and many
+# pages have no <h2> at all -- for those the section is the whole page, so the
+# block is what keeps a hand fix.
 _BLOCK_TAGS = ("pre", "table", "ul", "ol", "figure", "svg", "div",
                "blockquote", "details", "dl", "style", "script")
 
@@ -2748,9 +2740,8 @@ def _fm_dict(fm_text):
 # strings or lists of strings. A page whose template is driven by its
 # frontmatter (headline, lede, intro, seat lists: nested text) is translated
 # by a person, in the copy. Building the copy's frontmatter from the English
-# page (which is what a translation does) put ENGLISH back over that text:
-# on 2026-11-27 one run replaced 427 hand-translated strings in 56 copies,
-# seven About pages among them. The rule now: text the tool cannot translate
+# page (which is what a translation does) would put ENGLISH back over that
+# text in every such copy. The rule: text the tool cannot translate
 # is the copy's own. It is kept; when its English changes, the copy keeps its
 # text and the pair is flagged for a person (never English over a translation,
 # never silently stale).
@@ -3095,10 +3086,10 @@ STRUCTURE_CHECKS = [
 #
 # It is a LOSSLESSNESS check, not a count equality: every source span's text
 # must still appear inside a span of the output, with the same multiplicity. A
-# span whose text is gone was translated or dropped (the 2026-11-11 damage:
-# `Win (Left) + Shift (Left) + F23` -> `Win (Links) + Shift (Links) + F23`, and
-# `config.toml` -> prose). An ADDED span is not a loss -- the corpus shows the
-# model wrapping translated terms in backticks on its own, and failing a page
+# span whose text is gone was translated or dropped (for example
+# `Ctrl (Left) + Shift (Left) + F9` -> `Strg (Links) + Shift (Links) + F9`, or
+# `config.toml` -> prose). An ADDED span is not a loss -- models wrap
+# translated terms in backticks on their own, and failing a page
 # for that would report damage that is not damage.
 MD_INLINE_CODE_RE = re.compile(r"(?<!`)`([^`\n]+)`(?!`)")
 # Fenced blocks are excluded from the count: a fence's contents are code the
@@ -3107,9 +3098,8 @@ MD_INLINE_CODE_RE = re.compile(r"(?<!`)`([^`\n]+)`(?!`)")
 MD_FENCE_RE = re.compile(r"(?ms)^```[^\n]*\n.*?(?:^```[ \t]*$|\Z)")
 MD_STRUCTURE_CHECK = ("markdown inline code", MD_INLINE_CODE_RE)
 
-# Fence DELIMITERS are structure too, and until 2026-11-11 nothing counted
-# them: infoforge es was written with an `OK` line while the EN ```text block
-# at source lines 183-193 had been dissolved into prose (fence 14 -> 12).
+# Fence DELIMITERS are structure too: a copy can pass every other check while
+# an English ```text block has been dissolved into prose (fence 14 -> 12).
 # Counted on the whole body only -- never per chunk, for the same reason
 # MD_FENCE_RE exists: a block can straddle a chunk boundary, where a per-chunk
 # count would see two half-fences and burn rig time on a false retry.
@@ -3142,8 +3132,8 @@ def md_code_deltas(src, out):
 
 
 # HTML start-tag SHAPES are structure too. The count checks above cannot see a
-# tag that is still present but mangled -- the 2026-11-12 sweep found Hy-MT2
-# gluing prose onto a tag name (`<td无需...`), dropping `=` or a closing quote
+# tag that is still present but mangled -- an MT model may glue prose onto a
+# tag name (`<td无需...`), dropping `=` or a closing quote
 # in an attribute (`<strong class-step-title">`), escaping quotes (`class=\"x\"`),
 # closing an attribute with a curly quote, turning `&lt;id&gt;` into a raw
 # `<id>`, and leaking its own `<tfspan i="N">` placeholders. All of those change
@@ -3612,7 +3602,7 @@ def translate_with_recovery(site, rig, source_text, lang, make_translator=None,
 
 
 # ------------------------------------------------------------ string catalogs
-# 2026-11-12 (MakoBench i18n). A page is translated whole; a STRING CATALOG is a
+# A page is translated whole; a STRING CATALOG is a
 # YAML/JSON file whose selected string leaves are translated one by one into a
 # per-language catalog file. That is what a site needs for UI strings, column
 # names, explainer texts and banners that live in data files and templates, not
@@ -3813,7 +3803,7 @@ def catalog_state(site, spec, lang, force=False, follow=False):
         e = have.get(ptr)
         if e and e.get("failed") and not isinstance(e.get("text"), str):
             # this exact English failed verification before: it stays English until the
-            # English changes or a --force run retries it (never re-sent every night)
+            # English changes or a --force run retries it (never re-sent on every run)
             if e.get("src") == string_sha(text) and not force:
                 keep[ptr] = e
                 failed.append(ptr)
@@ -4102,10 +4092,9 @@ FORCE_HANDEDIT_STATES = ("FORCE(EDITED)", "FORCE(EDITED+STALE)")
 
 
 # ---------------------------------------------------------- failure memory
-# A page that fails verification is retried on the next run, and the nightly
-# walks its queue in order: a page that fails every night (the 2026-11-23 log:
-# one article, five languages, 413 s, four failures) was retried FIRST every
-# night and spent the budget the pages behind it needed. Failures are counted
+# A page that fails verification is retried on the next run, and a scheduled
+# run walks its queue in order: a page that fails every time would be retried
+# FIRST every time and spend the budget the pages behind it need. Failures are counted
 # per pair; a pair that failed before is queued after every fresh one, and the
 # report names pairs that keep failing so a human hears about them.
 def _failures_path(site):
@@ -5052,7 +5041,7 @@ def cmd_status(args, sites):
                     if state in ("MISSING", "STALE", "EDITED+STALE"):
                         print(f"    {state:{STATE_W}} {lang} {rel_src}")
         # Never print "all current" while a pair is out of date, whatever
-        # protects it: that exact wording hid 61 stale pairs for four days.
+        # protects it: that wording would hide stale pairs.
         if todo:
             print(f"  -> {todo} sibling(s) need translation")
         elif stale_edited:
