@@ -85,6 +85,12 @@ class TestFilesWindowsSpelling(es._EditedStaleSite):
             self.assertEqual(es.tf.resolve_files(self.site, [spec]), [self.rel], spec)
         self.assertEqual(es.tf.normalize_files(self.site, [win(self.rel)]), [self.rel])
 
+    def test_a_path_outside_the_root_is_left_exactly_as_given(self):
+        # a sibling folder sharing the root's name prefix, Windows-spelled:
+        # rejected (not made site-relative) and not rewritten either
+        other = self.root + "-backup\\content\\x.md"
+        self.assertEqual(es.tf.normalize_files(self.site, [other]), [other])
+
     def test_force_files_with_a_windows_spelling_selects_the_job(self):
         files = es.tf.resolve_files(self.site, [win(self.rel)])
         jobs, _ = es.tf.build_jobs(self.site, self.m, ["ja"], files, force=True)

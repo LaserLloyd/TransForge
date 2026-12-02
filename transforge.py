@@ -4880,16 +4880,23 @@ def under_root(path, root):
 
 
 def normalize_files(site, files):
-    """Legacy shape-only normaliser: absolute path under the site root -> path
-    relative to it, anything else left alone. It does NOT check that the result
+    """Legacy shape-only normaliser: a path under the site root -> path
+    relative to it ('/'-separated), a relative path -> its '/' form, an
+    absolute path outside the root left exactly as given. It does NOT check that the result
     names a real source page — use resolve_files() for that."""
     if not files:
         return None
     out = []
     for f in files:
         p = os.path.abspath(os.path.expanduser(f))
-        rel = os.path.relpath(p, site.root) if under_root(p, site.root) else f
-        out.append(site_rel(rel))
+        if under_root(p, site.root):
+            out.append(site_rel(os.path.relpath(p, site.root)))
+        elif os.path.isabs(os.path.expanduser(f)):
+            # outside the root (e.g. a sibling folder sharing the root's name
+            # prefix): never made site-relative, and left exactly as given
+            out.append(f)
+        else:
+            out.append(site_rel(f))       # a site-relative path, either separator
     return out
 
 
