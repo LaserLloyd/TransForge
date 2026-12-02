@@ -1,21 +1,20 @@
-"""2026-11-11: the two defects behind a four-day "all current" lie.
+"""Two defects that let `status` call out-of-date pages current.
 
-Bug 1 -- status lies. classify() returned EDITED before it ever looked at the
-source hash, so a sibling that was hand-edited AND out of date read as merely
-EDITED. `transforge status` therefore reported 0 stale, and the nightly scan
-(`transforge report`) printed "All translations current. Nothing to do."
-every night from 11-07 to 11-11 over 61 pairs that no longer matched their
-source.
+Bug 1 -- status lies. If classify() returns EDITED before it looks at the
+source hash, a sibling that is hand-edited AND out of date reads as merely
+EDITED. `transforge status` then reports 0 stale, and `transforge report`
+prints "All translations current. Nothing to do." over pairs that no longer
+match their source.
 
 Bug 2 -- the force path re-corrupts a hand-edited sibling. `--force --files`
-re-translated one without saying so, and the replacement came back damaged
+could re-translate one without saying so, and the replacement could come back damaged
 (Markdown backtick code spans dropped or translated). The masking/gate half of
 that fix lives with the code-span tests in test_transforge.py; this file pins
 the STATE and the FORCE POLICY.
 
 Contract pinned here:
   * EDITED+STALE is a state of its own -- its own status column, counted as
-    pending by status and by the nightly scan, never folded into EDITED.
+    pending by status and by the scan (`report`), never folded into EDITED.
   * a plain `run` never touches it and never calls it "current"; the documented
     remedy `--force --files` still re-translates it, and says out loud that it
     is replacing a hand edit.
@@ -53,8 +52,8 @@ def write(path, text):
 
 
 class _EditedStaleSite(unittest.TestCase):
-    """One page, one language, in the exact state the audit found 61 of:
-    the tool wrote the sibling, a human edited it, and THEN the source moved."""
+    """One page, one language: the tool wrote the sibling, a human edited it,
+    and THEN the source moved."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -93,8 +92,8 @@ class _EditedStaleSite(unittest.TestCase):
 # ------------------------------------------------------------------ classify
 class TestClassifyEditedStale(_EditedStaleSite):
     def test_edited_and_stale_is_its_own_state(self):
-        """The 61 pairs: hand-edited AND out of date. Reporting EDITED alone is
-        what made status say 0 stale."""
+        """Hand-edited AND out of date. Reporting EDITED alone would make
+        status say 0 stale."""
         self.assertEqual(tf.classify(self.site, self.m, self.rel, "ja")[0],
                          "EDITED+STALE")
 
@@ -138,8 +137,8 @@ class TestStatusFlagsEditedStale(_EditedStaleSite):
         self.assertIn("--force --files", out)
 
 
-# ------------------------------------------------------- nightly scan (report)
-class TestNightlyScanFlagsEditedStale(_EditedStaleSite):
+# --------------------------------------------------------------- scan (report)
+class TestScanFlagsEditedStale(_EditedStaleSite):
     def _report(self):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):

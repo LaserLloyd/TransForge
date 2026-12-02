@@ -206,10 +206,8 @@ class TestVerifyStructure(unittest.TestCase):
         self.assertTrue(any("script characters" in p for p in problems), problems)
 
     def test_lost_fenced_block_is_caught(self):
-        """2026-11-11: infoforge es was WRITTEN with an OK line while its EN
-        ```text block (the grounded system prompt) had become unfenced prose --
-        the verifier never counted fenced blocks. fence 14 -> 12 must be a
-        problem, at document level."""
+        """A copy whose EN ```text block became unfenced prose must not pass:
+        fence 14 -> 12 is a problem, at document level."""
         src = ("<p>" + "word " * 80 + "</p>\n"
                "```text\nYou are a grounded assistant.\n```\n")
         out = "<p>" + "mot " * 80 + "</p>\n"
@@ -406,10 +404,10 @@ class TestClassify(unittest.TestCase):
         self.assertEqual(tf.classify(self.site, self.m, self.rel, "ja")[0], "EDITED")
 
     def test_edited_and_stale_is_reported_as_both(self):
-        """2026-11-11: this used to assert "EDITED". Returning the single
-        earlier state is exactly why `status` reported 0 stale (and the nightly
-        scan "all current") over 61 pairs that were hand-edited AND out of
-        date -- the STALE check below it was never reached."""
+        """Not "EDITED": returning that single earlier state would make
+        `status` report 0 stale (and `report` "all current") over pairs that
+        are hand-edited AND out of date -- the STALE check below it would
+        never be reached."""
         self.sib("<p>訳</p>\n")
         self.record()
         self.sib("<p>手で直した</p>\n")
@@ -850,14 +848,13 @@ class TestStructureDeltas(unittest.TestCase):
 
 
 class TestInlinePlaceholderShape(unittest.TestCase):
-    """2026-11-06: the nightly failed three pages on "inline code 1 -> 0".
+    """Pages can fail on "inline code 1 -> 0" when the model paraphrases a
+    sentence and dissolves the span.
 
-    The inline placeholder body is now INDEX-PREFIXED ("i0:model").
-    Measured on the rig, on the chunk that actually failed, 5 samples each:
-    the bare body kept all 4 placeholders 0/5 (the model paraphrased the
-    sentence and dissolved the span), the prefixed body kept them 5/5. The
-    prefix makes the placeholder read as a machine token instead of a word
-    the translator folds into the prose."""
+    The inline placeholder body is INDEX-PREFIXED ("i0:model"): the prefix
+    makes the placeholder read as a machine token instead of a word the
+    translator folds into the prose, so it survives where a bare body is
+    lost."""
 
     def test_inline_body_carries_the_index_prefix(self):
         masked, spans = tf.mask_code_spans("<p>run <code>model</code> now</p>")
@@ -892,10 +889,10 @@ class TestInlinePlaceholderShape(unittest.TestCase):
 
 
 class TestFrontmatterJsonRecovery(unittest.TestCase):
-    """2026-11-06: two pages hard-failed with "frontmatter JSON parse failed
-    after retry" -- the model emitted a truncated/unescaped JSON object and
-    the old retry asked the same generic question again, so it failed the
-    same way twice. The retry is now CORRECTIVE (the model's own broken
+    """Pages can hard-fail with "frontmatter JSON parse failed after retry"
+    -- the model emits a truncated/unescaped JSON object, and a retry that
+    asks the same generic question again fails the same way twice. The retry
+    is CORRECTIVE (the model's own broken
     reply plus the parse error and the text around it), and a still-broken
     reply falls back to field-by-field plain text, which cannot be
     malformed JSON and holds every item count by construction."""
@@ -1059,15 +1056,12 @@ class TestMaskCodeSpans(unittest.TestCase):
 
 
 class TestMarkdownCodeSpanContract(unittest.TestCase):
-    """2026-11-11: the site's pages are Markdown. Their code is `backtick`
-    spans, not HTML <code> -- 54 of them on the page this was found on, against
-    4 HTML ones. Both the masker and STRUCTURE_CHECKS only knew HTML, so those
-    spans were handed to the model verbatim: it translated their contents
-    (`Win (Left)` -> `Win (Links)`) and sometimes dropped them entire, and
-    nothing noticed. That shipped as chatforge-local-npu-ai-assistant.{ar,de}.md
-    with 52/53 spans against the source's 54 and the F23 key combo mangled."""
+    """Markdown pages carry their code as `backtick` spans, not HTML <code>.
+    A masker and STRUCTURE_CHECKS that only know HTML hand those spans to the
+    model verbatim: it translates their contents (`Ctrl (Left)` ->
+    `Strg (Links)`) and sometimes drops them entire, and nothing notices."""
 
-    SRC = ("Remap `Win (Left) + Shift (Left) + F23` to `Ctrl+Alt+C` in "
+    SRC = ("Remap `Ctrl (Left) + Shift (Left) + F9` to `Ctrl+Alt+C` in "
            "`config.toml`.")
 
     def test_markdown_spans_are_masked_and_restored_verbatim(self):
@@ -1080,12 +1074,12 @@ class TestMarkdownCodeSpanContract(unittest.TestCase):
         # same measured asymmetry as an inline <code>: an opaque token gets
         # paraphrased away, a readable body survives.
         masked, _ = tf.mask_code_spans(self.SRC)
-        self.assertIn("i0:Win (Left) + Shift (Left) + F23", masked)
+        self.assertIn("i0:Ctrl (Left) + Shift (Left) + F9", masked)
 
     def test_a_translated_masked_body_is_discarded_on_restore(self):
         masked, spans = tf.mask_code_spans(self.SRC)
-        mangled = masked.replace("i0:Win (Left) + Shift (Left) + F23",
-                                 "i0:Win (Links) + Shift (Links) + F23")
+        mangled = masked.replace("i0:Ctrl (Left) + Shift (Left) + F9",
+                                 "i0:Strg (Links) + Shift (Links) + F9")
         self.assertEqual(tf.restore_code_spans(mangled, spans), self.SRC)
 
     def test_fence_delimiters_are_not_inline_spans(self):
@@ -1107,26 +1101,25 @@ class TestMarkdownCodeSpanContract(unittest.TestCase):
                                   tf.MD_STRUCTURE_CHECK[1]), 0)
 
     def test_a_dropped_markdown_span_is_a_delta(self):
-        out = "Remap Win (Left) + Shift (Left) + F23 to Ctrl+Alt+C in config.toml."
+        out = "Remap Ctrl (Left) + Shift (Left) + F9 to Ctrl+Alt+C in config.toml."
         self.assertIn(("markdown inline code", 3, 0),
                       tf.structure_deltas(self.SRC, out))
 
     def test_a_mangled_markdown_span_is_a_delta(self):
-        out = self.SRC.replace("Win (Left) + Shift (Left) + F23",
-                               "Win (Links) + Shift (Links) + F23")
+        out = self.SRC.replace("Ctrl (Left) + Shift (Left) + F9",
+                               "Strg (Links) + Shift (Links) + F9")
         names = [n for n, _, _ in tf.structure_deltas(self.SRC, out)]
         self.assertIn("markdown inline code", names)
 
     def test_an_added_markdown_span_is_not_a_loss(self):
-        """The corpus shows the model wrapping translated terms in backticks on
-        its own. Invented markup is a style difference; losing protected code
+        """Models wrap translated terms in backticks on their own. Invented markup is a style difference; losing protected code
         is the damage this contract is about."""
         out = self.SRC + " Also `otra cosa`."
         self.assertEqual(tf.structure_deltas(self.SRC, out), [])
 
     def test_document_gate_rejects_a_lost_markdown_span(self):
         site = make_site(link_dirs=[])
-        out = "Remap Win (Left) + Shift (Left) + F23 to Ctrl+Alt+C in config.toml."
+        out = "Remap Ctrl (Left) + Shift (Left) + F9 to Ctrl+Alt+C in config.toml."
         problems = tf.verify_structure(self.SRC, out, "ja", site)
         self.assertTrue(
             any(p.startswith("markdown inline code") for p in problems), problems)
@@ -1150,11 +1143,11 @@ class TestMarkdownCodeSpanContract(unittest.TestCase):
         return tf.Translator(site, rig), rig
 
     def test_a_chunk_is_translated_with_its_spans_hidden_and_restored(self):
-        src = "Press `Win (Left) + Shift (Left) + F23` to remap."
-        reply = ('Drücke <tfspan i="0">i0:Win (Links) + Shift (Links) + F23'
+        src = "Press `Ctrl (Left) + Shift (Left) + F9` to remap."
+        reply = ('Drücke <tfspan i="0">i0:Strg (Links) + Shift (Links) + F9'
                  '</tfspan> zum Belegen.')
         tr, rig = self._translator([(reply, "stop")])
-        self.assertIn("`Win (Left) + Shift (Left) + F23`",
+        self.assertIn("`Ctrl (Left) + Shift (Left) + F9`",
                       tr.translate_chunk(src, "de"))
         self.assertNotIn("`", rig.calls[0]["messages"][-1]["content"])
 
@@ -2124,15 +2117,11 @@ class TestExcludeTermsInPrompt(unittest.TestCase):
 
 
 class TestReportHeading(unittest.TestCase):
-    """The fleet artifact check (fleet.yaml, translate-web-changes) requires the
-    literal line "## Translation scan (transforge)" in the day's memory file.
-
-    The report step appends that section, so the heading is a CONTRACT between
-    this file and the cron-artifact check -- for weeks the nightly wrote
-    "### transforge nightly (...)" instead and the check read the section as
-    missing. The heading must therefore be EXACTLY "## Translation scan
-    (transforge)": the timestamp goes on its own sub-line, never welded onto
-    the heading line."""
+    """`report --append FILE` writes a section under the literal heading
+    "## Translation scan (transforge)". Tools that read the file look for that
+    exact line, so the heading is a CONTRACT: it must be EXACTLY "## Translation
+    scan (transforge)", and the timestamp goes on its own sub-line, never
+    welded onto the heading line."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

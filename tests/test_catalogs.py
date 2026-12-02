@@ -313,7 +313,7 @@ class TestFailedRemembered(CatalogSite):
 
 
 class TestPlaceholderMask(CatalogSite):
-    """Hy-MT2 translates placeholder NAMES ({funded} -> {Financiado}). The model only ever sees
+    """Hy-MT2 translates placeholder NAMES ({done} -> {Hecho}). The model only ever sees
     numbered stand-ins; the real names go back in after it answers."""
 
     def test_model_never_sees_placeholder_names_and_names_come_back(self):
@@ -331,9 +331,9 @@ class TestPlaceholderMask(CatalogSite):
         self.assertNotIn("text", self.out("c/i18n/notices.ja.yaml")["strings"]["/a.ui/text"])
 
     def test_mask_round_trip(self):
-        masked, names = tf.mask_placeholders("Funding goal {goal}, {funded} so far ({goal}).")
-        self.assertEqual(masked, "Funding goal {0}, {1} so far ({0}).")
-        self.assertEqual(tf.unmask_placeholders("目標 {0}、{1}（{0}）", names), "目標 {goal}、{funded}（{goal}）")
+        masked, names = tf.mask_placeholders("Reading goal {goal}, {done} so far ({goal}).")
+        self.assertEqual(masked, "Reading goal {0}, {1} so far ({0}).")
+        self.assertEqual(tf.unmask_placeholders("目標 {0}、{1}（{0}）", names), "目標 {goal}、{done}（{goal}）")
         self.assertEqual(tf.mask_placeholders("no slots"), ("no slots", []))
         # a source that already has numeric braces is left alone (no ambiguity)
         self.assertEqual(tf.mask_placeholders("{0} and {name}"), ("{0} and {name}", []))

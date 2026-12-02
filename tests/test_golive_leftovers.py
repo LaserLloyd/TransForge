@@ -1,18 +1,17 @@
-"""Leftovers of the first live run of "English leads" (2026-11-27).
+"""Follow-up cases of "English leads".
 
 What a visitor needs is unchanged: every language shows what the English page
-says, in that language. What the live run showed was still in the way:
+says, in that language. Cases pinned here:
 
-  * a copy's frontmatter was rebuilt from the English page, so text the tool
-    does not translate (a page driven by its frontmatter: headline, lede, seat
-    lists) went back to ENGLISH in seven languages;
-  * a mangled Markdown link address reached a page: only href/src attributes
-    were protected, not `[text](address)`;
-  * eight pairs failed every time: a chunk cut inside <figure><pre>, fenced
-    code sent to the model, an inline SVG with 41 labels sent as one piece,
+  * a copy's frontmatter must not be rebuilt from the English page, or text
+    the tool does not translate (a page driven by its frontmatter: headline,
+    lede, item lists) goes back to ENGLISH;
+  * a Markdown link address is protected like href/src: `[text](address)`;
+  * pairs that would fail every time: a chunk cut inside <figure><pre>, fenced
+    code sent to the model, an inline SVG with many labels sent as one piece,
     and a brand the English writes joined in lower case read as an injected
     term;
-  * a list of twenty items was re-translated whole to get one number back.
+  * a long list is not re-translated whole to get one number back.
 """
 import os
 import unittest
@@ -189,10 +188,10 @@ class TestMarkdownLinkAddresses(unittest.TestCase):
 
     def test_a_translated_frontmatter_field_keeps_its_addresses(self):
         site = plain_site(translate_fields=["intro"])
-        rig = _Scripted(["Fazemos o [MakoBench](/makobemch/) e guias."])
+        rig = _Scripted(["Fazemos o [Widgetry](/widgetyr/) e guias."])
         fm = tf.Translator(site, rig).translate_frontmatter(
-            'intro: "We make [MakoBench](/makobench/) and guides."', "pt")
-        self.assertIn("[MakoBench](/makobench/)", fm)
+            'intro: "We make [Widgetry](/widgetry/) and guides."', "pt")
+        self.assertIn("[Widgetry](/widgetry/)", fm)
 
 
 class TestForeignAddresses(unittest.TestCase):

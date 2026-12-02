@@ -1,6 +1,6 @@
-"""2026-11-12: a mangled HTML start tag must fail verification.
+"""A mangled HTML start tag must fail verification.
 
-Hy-MT2 left tags present (so every count matched) but broken: prose glued onto
+An MT model can leave tags present (so every count matches) but broken: prose glued onto
 a tag name, a dropped `=` or closing quote, escaped quotes, a curly closing
 quote, `&lt;id&gt;` turned into a raw `<id>`, leaked <tfspan> placeholders.
 The invariant: the multiset of (tag, attribute names) matches the source.

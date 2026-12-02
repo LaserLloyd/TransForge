@@ -1,12 +1,9 @@
-"""2026-11-11: link targets are copied from the source, never carried by the model.
+"""Link targets are copied from the source, never carried by the model.
 
-The bug this pins is the third face of the same defect the nightly and
-EDITED+STALE work fixed: a `--force --files` re-translation could return a page
-whose href VALUES had been re-written by the model -- `guide` -> `guise`,
-`llm` -> `llM`, and a dropped /<lang>/ prefix -- while every COUNT stayed the
-same, so the structural gate saw nothing. Three publish attempts died on it on
-2026-11-11 (ALERT FINDINGS 4, 15, 22, 23) and every content-tree fix was
-overwritten by the next sweep.
+A re-translation can return a page whose href VALUES were re-written by the
+model -- `guide` -> `guise`, `llm` -> `llM`, a dropped /<lang>/ prefix --
+while every COUNT stays the same, so the structural gate sees nothing and the
+copy links to pages that do not exist.
 
 Contract pinned here:
   * a URL/path is not prose: after translation every href/src value equals the
@@ -54,7 +51,7 @@ SRC = (
     f"<p>{PAD}</p>\n"
 )
 
-# The exact damage the sweep produced: "guide" -> "guise", and the same span
+# The damage this guards against: "guide" -> "guise", and the same span
 # count, so no structural check above sees it.
 OUT_MANGLED = (
     '<p>まず<a href="/projects/deepseek-running-locally-a-4-step-guise-'

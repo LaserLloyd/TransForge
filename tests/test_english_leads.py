@@ -10,10 +10,10 @@ anything. What was in the way:
     page was thrown away -- or, if the sibling was hand-edited, the page was
     frozen forever (EDITED+STALE: protected, never updated);
   * nothing compared the NUMBERS of a page with its translation, the one fact
-    class a benchmark site cannot get wrong;
+    class a results page cannot get wrong;
   * hand-made siblings with no manifest record (UNTRACKED) could never become
     "out of date" at all;
-  * a page that failed every night was retried first every night.
+  * a page that failed on every run was retried first on every run.
 
 Contract pinned here:
   * the unit of reuse is an <h2> section; a section whose English text is

@@ -539,7 +539,7 @@ class TestRunRepairsNumbers(_Run):
         write(self.src_abs, two_block_page("one", "refused 51 requests", "three v2"))
         self.rig_class(NumberEater)
         rc, out = self.cmd(tf.cmd_run)
-        self.assertEqual(rc, 1, out)                           # the cron row shows it
+        self.assertEqual(rc, 1, out)                           # a scheduler sees it
         text = tf.read_text(self.sib_abs)
         self.assertIn("訳:refused 50 requests", text)           # previous good block
         self.assertIn("訳:three v2", text)                      # the rest moved on
