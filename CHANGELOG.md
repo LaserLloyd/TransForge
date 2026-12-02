@@ -102,12 +102,18 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
   sent as numbered stand-ins (`{0}`) and named again afterwards: Hy-MT2
   translated the names (`{funded}` -> `{Financiado}`) in about 1% of strings
   on a first real run. A string that still fails verification is recorded
-  (`failed:`, no text) and not re-sent every night; a changed English or
+  (`failed:`, no text) and not re-sent on every run; a changed English or
   `--force --files` retries it.
 - `TRANSFORGE_CONFIG` and `TRANSFORGE_STATE_DIR` override the config file and
   the state directory (scratch runs and tests).
 
 ### Fixed
+- Windows: paths relative to the site root are kept with `/` everywhere they
+  are stored, compared, printed or used as keys. Catalog entries were keyed
+  with `\`, so catalogs failed to run or to match `--files`, and
+  `run --force --files content/projects/foo.md` selected no job.
+- Native Windows has no site lock (no `fcntl`); a writing command now says so
+  in one warning line instead of carrying on silently.
 - `verify_structure` now counts fenced Markdown block delimiters (bodies only,
   document level — never per chunk, where a block can straddle a boundary).
   A lost fenced block used to pass the gate: a sibling could be written with
