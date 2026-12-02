@@ -500,19 +500,26 @@ def pick_site(sites, name):
 
 
 # ---------------------------------------------------------------- manifest
+def site_rel(path):
+    """The one form of a path relative to the site root: '/'-separated and
+    normalised, on every OS. Relative site paths pass through here once, where
+    they enter (discovery, catalog specs, --files), so every key, comparison
+    and printed line uses '/' whatever the platform (os.path calls on Windows
+    accept '/' as well)."""
+    return posixpath.normpath(str(path).replace("\\", "/"))
+
+
 def manifest_key(rel_src, lang):
     """'<rel_src>|<lang>' with rel_src '/'-separated and normalised.
 
-    The same key on every OS: discovery returns native paths (backslashes on
-    Windows), and before 0.2.0 a Windows run stored MIXED keys
+    The same key on every OS (site_rel). Before 0.2.0 a Windows run stored MIXED keys
     ('content/projects\\foo.md'). Keying on the native form made every entry
     of an older manifest -- or of one written on the other OS, e.g. a Windows
     manifest in the Linux container -- unmatched: the pages read UNTRACKED and
     the next status/plan/run PRUNED the entries (src_sha history included, so
     the documented `accept --all` remedy then accepted STALE siblings as
     current)."""
-    rel = posixpath.normpath(str(rel_src).replace("\\", "/"))
-    return f"{rel}|{lang}"
+    return f"{site_rel(rel_src)}|{lang}"
 
 
 def _canonical_key(key):
@@ -596,9 +603,7 @@ def discover_sources(site):
                 continue
             if _opts_out(os.path.join(full, fn)):
                 continue
-            # normpath: content_dirs are written with '/', and on Windows a bare
-            # join would give mixed separators that never match --files specs.
-            out.append(os.path.normpath(os.path.join(d, fn)))
+            out.append(site_rel(posixpath.join(d, fn)))
     return out
 
 
@@ -3717,7 +3722,7 @@ def _check_spec(site, raw, where):
     skip = raw.get("skip_if") or {}
     if not isinstance(skip, dict):
         raise CatalogError(f"{where}: skip_if must be a table")
-    return {"source": os.path.normpath(src), "out": os.path.normpath(out),
+    return {"source": site_rel(src), "out": site_rel(out),
             "select": list(sel), "skip_if": dict(skip)}
 
 
@@ -4888,7 +4893,7 @@ def normalize_files(site, files):
     for f in files:
         p = os.path.abspath(os.path.expanduser(f))
         rel = os.path.relpath(p, site.root) if under_root(p, site.root) else f
-        out.append(rel)
+        out.append(site_rel(rel))
     return out
 
 
@@ -4930,7 +4935,7 @@ def _opt_out_hint(site, spec):
                 continue
             reason = _page_opt_out_reason(os.path.join(full, fn))
             if reason:
-                return (f"{os.path.join(d, fn)} exists but opts out of "
+                return (f"{site_rel(posixpath.join(d, fn))} exists but opts out of "
                         f"translation ({reason}) — remove that key to translate it")
     return None
 
@@ -4958,7 +4963,7 @@ def resolve_files(site, specs):
     for spec in specs:
         p = os.path.abspath(os.path.expanduser(spec))
         rel = os.path.relpath(p, site.root) if under_root(p, site.root) else spec
-        rel = os.path.normpath(rel)
+        rel = site_rel(rel)
         if rel in by_rel:
             resolved.append(rel)
             continue

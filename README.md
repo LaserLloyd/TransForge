@@ -397,7 +397,7 @@ Site keys (only meaningful per-site):
 
 ## Manifest and staleness model
 
-Manifest keys use `/` on every OS, so a manifest moves between Windows, Linux and the container unchanged. Older spellings (the mixed `/` and `\` keys a Windows run wrote before 0.2.0, backslash keys, `./content/...`) are re-keyed with their history when the manifest is read, so `STALE` pages stay `STALE`. Do not run `accept --all` to "rebuild" an old manifest: it records every existing sibling as current, stale ones included.
+Paths relative to the site root use `/` on every OS: in manifest keys, catalog entries, `--files` matching and printed lines. A manifest moves between Windows, Linux and the container unchanged, and `--files` accepts either separator. Older spellings (the mixed `/` and `\` keys a Windows run wrote before 0.2.0, backslash keys, `./content/...`) are re-keyed with their history when the manifest is read, so `STALE` pages stay `STALE`. Do not run `accept --all` to "rebuild" an old manifest: it records every existing sibling as current, stale ones included.
 
 The manifest keys `<rel_source>|<lang>` → `{src_sha, out_sha, cfg, model, out,
 translated_at, duration_s}`. `cfg` is `cfg_hash()`: a hash of everything that
