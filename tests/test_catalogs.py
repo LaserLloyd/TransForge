@@ -1,4 +1,4 @@
-"""String catalogs (2026-11-12, MakoBench i18n).
+"""String catalogs.
 
 A site can declare YAML/JSON files whose STRING LEAVES are translated one by one
 into a per-language catalog file, instead of whole pages:
@@ -18,7 +18,7 @@ Contract pinned here:
     that keeps failing is left out (the site falls back to English for it) and the
     run exits 1;
   * plan/status/report list catalogs in the page format, and `run --files <source>`
-    runs just that catalog, so the nightly's per-item queue picks them up.
+    runs just that catalog, so a per-item queue can pick them up.
 """
 import argparse
 import contextlib
@@ -56,23 +56,23 @@ total:
   title: >-
     Total
   short: >-
-    Code plus Chat, up to {ceil_code} points. See [the tests](/makobench/tests/).
-judges:
-  some-id: Some Judge
+    Read plus Write, up to {ceil_max} points. See [the rules](/handbook/rules/).
+authors:
+  some-id: Some Author
 """
 
-FUNDING = """\
+NOTICES = """\
 a.ui:
   class: ui
-  text: "{ranked} ranked of {total} models"
+  text: "{shown} shown of {total} items"
 a.legal:
   class: legal
   text: "Refunds are not possible."
 """
 
 BOARD = {"rows": [{"model": "Secret-Model-7B", "total": 17.25}],
-         "columns": [{"key": "total", "label": "Total", "title": "Code + Chat"}],
-         "legend": ["Class is a coarse band on Total: S >= 16."]}
+         "columns": [{"key": "total", "label": "Total", "title": "Read + Write"}],
+         "legend": ["Band is a coarse grade on Total: A >= 16."]}
 
 
 class FakeStringRig:
@@ -100,7 +100,7 @@ class CatalogSite(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = self.tmp.name
         write(os.path.join(self.root, "c/explainers.yaml"), EXPLAINERS)
-        write(os.path.join(self.root, "c/i18n/funding.en.yaml"), FUNDING)
+        write(os.path.join(self.root, "c/i18n/notices.en.yaml"), NOTICES)
         write(os.path.join(self.root, "c/board.json"), json.dumps(BOARD))
         write(os.path.join(self.root, "c/i18n/catalogs.toml"), """
 [[catalog]]
@@ -115,7 +115,7 @@ select = ["/columns/*/label", "/columns/*/title", "/legend/*"]
             "catalogs": [
                 {"source": "c/explainers.yaml", "out": "c/i18n/explainers.{lang}.yaml",
                  "select": ["/*/title", "/*/short"]},
-                {"source": "c/i18n/funding.en.yaml", "out": "c/i18n/funding.{lang}.yaml",
+                {"source": "c/i18n/notices.en.yaml", "out": "c/i18n/notices.{lang}.yaml",
                  "select": ["/*/text"], "skip_if": {"class": "legal"}},
             ]})
 
@@ -150,7 +150,7 @@ class TestSelection(CatalogSite):
         self.assertEqual(got[0][1], "Total")
 
     def test_skip_if_drops_legal_strings(self):
-        doc = yaml.safe_load(FUNDING)
+        doc = yaml.safe_load(NOTICES)
         got = dict(tf.select_strings(doc, ["/*/text"], {"class": "legal"}))
         self.assertIn("/a.ui/text", got)
         self.assertNotIn("/a.legal/text", got)
@@ -164,7 +164,7 @@ class TestSelection(CatalogSite):
 
     def test_inline_and_index_catalogs_are_both_read(self):
         self.assertEqual(set(self.specs()),
-                         {"c/explainers.yaml", "c/i18n/funding.en.yaml", "c/board.json"})
+                         {"c/explainers.yaml", "c/i18n/notices.en.yaml", "c/board.json"})
 
     def test_a_bad_catalog_entry_is_skipped_not_fatal(self):
         self.site.catalogs.append({"source": "c/explainers.yaml"})   # no out/select
@@ -234,10 +234,10 @@ class TestRun(CatalogSite):
     def test_a_string_that_drops_a_placeholder_is_left_out_and_fails(self):
         def bad(src):
             return "テスト " + src.replace("{0}", "ランク")   # the model only sees stand-ins
-        _, res, _ = self.run_catalogs(bad, files=["c/i18n/funding.en.yaml"])
+        _, res, _ = self.run_catalogs(bad, files=["c/i18n/notices.en.yaml"])
         self.assertEqual(res["fail"], 1)
-        path = os.path.join(self.root, "c/i18n/funding.ja.yaml")
-        out = self.out("c/i18n/funding.ja.yaml")["strings"] if os.path.exists(path) else {}
+        path = os.path.join(self.root, "c/i18n/notices.ja.yaml")
+        out = self.out("c/i18n/notices.ja.yaml")["strings"] if os.path.exists(path) else {}
         self.assertNotIn("text", out.get("/a.ui/text", {}))     # no translation: the site shows English
 
     def test_retry_recovers_a_bad_first_answer(self):
@@ -246,15 +246,15 @@ class TestRun(CatalogSite):
         def flaky(src):
             calls["n"] += 1
             return "テスト ランク" if calls["n"] == 1 else ja(src)
-        _, res, _ = self.run_catalogs(flaky, files=["c/i18n/funding.en.yaml"])
+        _, res, _ = self.run_catalogs(flaky, files=["c/i18n/notices.en.yaml"])
         self.assertEqual(res["fail"], 0)
 
     def test_link_target_is_copied_from_the_source(self):
         def mangle(src):
-            return ja(src).replace("/makobench/tests/", "/makobench/test/")
+            return ja(src).replace("/handbook/rules/", "/handbook/rule/")
         self.run_catalogs(mangle, files=["c/explainers.yaml"])
         out = self.out("c/i18n/explainers.ja.yaml")["strings"]
-        self.assertIn("](/makobench/tests/)", out["/total/short"]["text"])
+        self.assertIn("](/handbook/rules/)", out["/total/short"]["text"])
 
     def test_files_filter_runs_one_catalog(self):
         rig, _, _ = self.run_catalogs(files=["c/board.json"])
@@ -274,41 +274,41 @@ class TestRun(CatalogSite):
 
 
 class TestFailedRemembered(CatalogSite):
-    """A string that fails verification stays English and is not re-sent every night; a changed
+    """A string that fails verification stays English and is not re-sent on every run; a changed
     English or a --force run tries it again."""
 
     def drop(self, src):
         return "テスト " + src.replace("{0}", "")
 
     def test_failed_string_is_remembered_and_not_resent(self):
-        _, res, _ = self.run_catalogs(self.drop, files=["c/i18n/funding.en.yaml"])
+        _, res, _ = self.run_catalogs(self.drop, files=["c/i18n/notices.en.yaml"])
         self.assertEqual(res["fail"], 1)
-        ent = self.out("c/i18n/funding.ja.yaml")["strings"]["/a.ui/text"]
+        ent = self.out("c/i18n/notices.ja.yaml")["strings"]["/a.ui/text"]
         self.assertNotIn("text", ent)
-        self.assertEqual(ent["src"], tf.string_sha("{ranked} ranked of {total} models"))
+        self.assertEqual(ent["src"], tf.string_sha("{shown} shown of {total} items"))
         self.assertIn("placeholders", ent["failed"])
-        st = tf.catalog_state(self.site, self.specs()["c/i18n/funding.en.yaml"], "ja")
+        st = tf.catalog_state(self.site, self.specs()["c/i18n/notices.en.yaml"], "ja")
         self.assertEqual((st["state"], st["pending"], st["failed"]), ("CURRENT", [], ["/a.ui/text"]))
-        rig, _, _ = self.run_catalogs(files=["c/i18n/funding.en.yaml"])
+        rig, _, _ = self.run_catalogs(files=["c/i18n/notices.en.yaml"])
         self.assertEqual(rig.sent, [])
 
     def test_force_or_a_changed_english_retries_it(self):
-        self.run_catalogs(self.drop, files=["c/i18n/funding.en.yaml"])
-        rig, res, _ = self.run_catalogs(files=["c/i18n/funding.en.yaml"], force=True)
+        self.run_catalogs(self.drop, files=["c/i18n/notices.en.yaml"])
+        rig, res, _ = self.run_catalogs(files=["c/i18n/notices.en.yaml"], force=True)
         self.assertEqual(res["ok"], 1)
-        self.assertIn("text", self.out("c/i18n/funding.ja.yaml")["strings"]["/a.ui/text"])
-        self.run_catalogs(self.drop, files=["c/i18n/funding.en.yaml"], force=True)
-        write(os.path.join(self.root, "c/i18n/funding.en.yaml"), FUNDING.replace("models", "models total"))
-        rig, res, _ = self.run_catalogs(files=["c/i18n/funding.en.yaml"])
+        self.assertIn("text", self.out("c/i18n/notices.ja.yaml")["strings"]["/a.ui/text"])
+        self.run_catalogs(self.drop, files=["c/i18n/notices.en.yaml"], force=True)
+        write(os.path.join(self.root, "c/i18n/notices.en.yaml"), NOTICES.replace("items", "items total"))
+        rig, res, _ = self.run_catalogs(files=["c/i18n/notices.en.yaml"])
         self.assertEqual(len(rig.sent), 1)
         self.assertEqual(res["ok"], 1)
 
     def test_a_rig_error_is_not_remembered_as_a_failure(self):
         def boom(src):
             raise RuntimeError("connection reset")
-        self.run_catalogs(boom, files=["c/i18n/funding.en.yaml"])
-        path = os.path.join(self.root, "c/i18n/funding.ja.yaml")
-        strings = self.out("c/i18n/funding.ja.yaml")["strings"] if os.path.exists(path) else {}
+        self.run_catalogs(boom, files=["c/i18n/notices.en.yaml"])
+        path = os.path.join(self.root, "c/i18n/notices.ja.yaml")
+        strings = self.out("c/i18n/notices.ja.yaml")["strings"] if os.path.exists(path) else {}
         self.assertNotIn("/a.ui/text", strings)
 
 
@@ -322,13 +322,13 @@ class TestPlaceholderMask(CatalogSite):
         rig, res, _ = self.run_catalogs(fn=translating)
         self.assertEqual(res["fail"], 0)
         self.assertFalse([s for s in rig.sent if re.search(r"\{[A-Za-z_]", s)], rig.sent)
-        ent = self.out("c/i18n/funding.ja.yaml")["strings"]["/a.ui/text"]
-        self.assertEqual(ent["text"], "テスト {ranked} ranked of {total} models")
+        ent = self.out("c/i18n/notices.ja.yaml")["strings"]["/a.ui/text"]
+        self.assertEqual(ent["text"], "テスト {shown} shown of {total} items")
 
     def test_a_dropped_stand_in_still_fails(self):
         rig, res, _ = self.run_catalogs(fn=lambda s: "テスト " + re.sub(r"\{\d+\}", "", s))
         self.assertGreater(res["fail"], 0)
-        self.assertNotIn("text", self.out("c/i18n/funding.ja.yaml")["strings"]["/a.ui/text"])
+        self.assertNotIn("text", self.out("c/i18n/notices.ja.yaml")["strings"]["/a.ui/text"])
 
     def test_mask_round_trip(self):
         masked, names = tf.mask_placeholders("Funding goal {goal}, {funded} so far ({goal}).")

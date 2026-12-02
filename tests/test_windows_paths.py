@@ -52,7 +52,7 @@ class TestCatalogSpecsWindowsSpelling(cat.CatalogSite):
     def test_specs_are_keyed_with_slashes(self):
         specs = self.specs()
         self.assertEqual(set(specs),
-                         {"c/explainers.yaml", "c/i18n/funding.en.yaml", "c/board.json"})
+                         {"c/explainers.yaml", "c/i18n/notices.en.yaml", "c/board.json"})
         self.assertEqual(specs["c/explainers.yaml"]["out"], "c/i18n/explainers.{lang}.yaml")
         self.assertEqual(cat.tf.catalog_out_rel(specs["c/explainers.yaml"], "ja"),
                          "c/i18n/explainers.ja.yaml")

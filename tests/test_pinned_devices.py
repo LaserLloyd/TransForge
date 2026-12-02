@@ -18,11 +18,11 @@ from _fakesf import FakeStudioForge
 
 tf = g.tf
 
-BENCH_5090 = {"holder": "crucibleforge", "kind": "benchmark", "devices": [0, 1]}
-LANE2_3090 = {"holder": "bench-lane-2", "kind": "benchmark", "devices": [2]}
-SPEECH = {"holder": "speechforge", "kind": "other", "devices": [3]}
+BENCH_A = {"holder": "bench-a", "kind": "benchmark", "devices": [3, 4]}
+BENCH_B = {"holder": "bench-b", "kind": "benchmark", "devices": [1]}
+OTHER = {"holder": "audio-svc", "kind": "other", "devices": [2]}
 READY = {"model_id": "vendor/m", "state": "ready",
-         "plan": {"parallel": 2, "ctx_per_slot": 16384, "devices": [2]}}
+         "plan": {"parallel": 2, "ctx_per_slot": 16384, "devices": [1]}}
 
 
 def make_site(**kw):
@@ -62,13 +62,13 @@ class _Case(unittest.TestCase):
         sf.route("GET", "/api/leases", 200, {"leases": leases})
         sf.route("GET", "/v1/models", 200, {"data": [{"id": "vendor/m"}]})
         sf.route("GET", "/api/status", 200, {"loaded": []})
-        sf.route("POST", "/api/leases", 200, {"lease_id": "L1", "devices": [2]})
+        sf.route("POST", "/api/leases", 200, {"lease_id": "L1", "devices": [1]})
         sf.route("POST", "/api/leases/L1/touch", 200, {})
         sf.route("DELETE", "/api/leases/L1", 200, {})
         sf.route("POST", "/api/models/", load[0], load[1], exact=False)
 
     def warm(self, site, ready_after_load=True):
-        """warmup() with the model absent until the load, ready (on GPU 2) after."""
+        """warmup() with the model absent until the load, ready (on GPU 1) after."""
         rig = tf.Rig(site)
         state = {"loaded": False}
         orig_req = rig._req
@@ -92,27 +92,27 @@ class TestPinnedLoad(_Case):
     def test_load_request_is_bounded_to_the_pinned_cards(self):
         with FakeStudioForge() as sf:
             self.rig_server(sf, [])
-            rig, n, out = self.warm(make_site(endpoint=sf.url, devices=[2]))
+            rig, n, out = self.warm(make_site(endpoint=sf.url, devices=[1]))
             load = bodies(sf, "POST", "/api/models/vendor%2Fm/load")
             lease = bodies(sf, "POST", "/api/leases")
             other = bodies(sf, "POST", "/api/models/vendor%2Fm/load-recommended")
         self.assertEqual(len(load), 1)
         self.assertEqual(other, [])                      # the planner route is not used
-        self.assertEqual(load[0]["devices"], [2])        # exactly the pinned card
+        self.assertEqual(load[0]["devices"], [1])        # exactly the pinned card
         self.assertNotIn("allowed_devices", load[0])
         self.assertEqual(load[0]["ctx_size"], 16384)
         self.assertEqual(load[0]["parallel"], tf.PINNED_AUTO_MAX_SLOTS)   # "auto"
-        self.assertEqual(lease[0]["devices"], [2])
+        self.assertEqual(lease[0]["devices"], [1])
         self.assertFalse(lease[0]["force"])
         self.assertNotIn(tf._holder_family(lease[0]["holder"]), tf.BENCH_LEASE_HOLDERS)
         self.assertNotEqual(lease[0]["holder"].lower().split("-")[0], "benchmark")
         self.assertEqual(n, 2)
-        self.assertIn("pinned to GPU [2]: 2 slot(s)", out)
+        self.assertIn("pinned to GPU [1]: 2 slot(s)", out)
 
     def test_integer_concurrency_caps_the_slots_requested(self):
         with FakeStudioForge() as sf:
             self.rig_server(sf, [])
-            self.warm(make_site(endpoint=sf.url, devices=[2], concurrency=1))
+            self.warm(make_site(endpoint=sf.url, devices=[1], concurrency=1))
             load = bodies(sf, "POST", "/api/models/vendor%2Fm/load")
         self.assertEqual(load[0]["parallel"], 1)
 
@@ -131,10 +131,10 @@ class TestPinnedLoad(_Case):
     def test_resident_outside_the_pinned_card_is_replanned_onto_it(self):
         with FakeStudioForge() as sf:
             self.rig_server(sf, [])
-            site = make_site(endpoint=sf.url, devices=[2])
+            site = make_site(endpoint=sf.url, devices=[1])
             rig = tf.Rig(site)
             wrong = {"model_id": "vendor/m", "state": "ready",
-                     "plan": {"parallel": 4, "ctx_per_slot": 16384, "devices": [0, 1]}}
+                     "plan": {"parallel": 4, "ctx_per_slot": 16384, "devices": [3, 4]}}
             seq = iter([wrong, READY, READY, READY])
             with mock.patch.object(rig, "loaded_row", lambda mid: next(seq)), \
                     mock.patch.object(rig, "wait_ready", lambda *a, **k: READY), \
@@ -147,7 +147,7 @@ class TestPinnedLoad(_Case):
     def test_resident_on_the_pinned_card_is_kept(self):
         with FakeStudioForge() as sf:
             self.rig_server(sf, [])
-            site = make_site(endpoint=sf.url, devices=[2])
+            site = make_site(endpoint=sf.url, devices=[1])
             rig = tf.Rig(site)
             with mock.patch.object(rig, "loaded_row", lambda mid: READY), \
                     mock.patch.object(rig, "wait_ready", lambda *a, **k: READY), \
@@ -158,7 +158,7 @@ class TestPinnedLoad(_Case):
         self.assertNotIn(("POST", "/api/models/vendor%2Fm/load"), seen)
 
     def test_fewer_slots_when_the_card_is_small(self):
-        rig = tf.Rig(make_site(devices=[2]))
+        rig = tf.Rig(make_site(devices=[1]))
         asked = []
 
         def req(method, path, body=None, **kw):
@@ -170,12 +170,12 @@ class TestPinnedLoad(_Case):
             return {}
 
         with mock.patch.object(rig, "_req", req):
-            got = rig.load_on_devices("vendor/m", 16384, 3, [2], 8)
+            got = rig.load_on_devices("vendor/m", 16384, 3, [1], 8)
         self.assertEqual(got, 2)
         self.assertEqual(asked, [8, 7, 6, 5, 4, 3, 2])
 
     def test_nothing_fits_raises_and_never_widens(self):
-        rig = tf.Rig(make_site(devices=[2]))
+        rig = tf.Rig(make_site(devices=[1]))
         seen = []
 
         def req(method, path, body=None, **kw):
@@ -185,17 +185,17 @@ class TestPinnedLoad(_Case):
 
         with mock.patch.object(rig, "_req", req):
             with self.assertRaises(tf.urllib.error.HTTPError):
-                rig.load_on_devices("vendor/m", 16384, 3, [2], 3)
+                rig.load_on_devices("vendor/m", 16384, 3, [1], 3)
         self.assertEqual([b["parallel"] for b in seen], [3, 2, 1])
-        self.assertTrue(all(b["devices"] == [2] for b in seen))
+        self.assertTrue(all(b["devices"] == [1] for b in seen))
 
     def test_serving_outside_the_pinned_card_after_load_is_refused(self):
         with FakeStudioForge() as sf:
             self.rig_server(sf, [])
-            site = make_site(endpoint=sf.url, devices=[2])
+            site = make_site(endpoint=sf.url, devices=[1])
             rig = tf.Rig(site)
             wrong = {"model_id": "vendor/m", "state": "ready",
-                     "plan": {"parallel": 2, "devices": [0, 1]}}
+                     "plan": {"parallel": 2, "devices": [3, 4]}}
             seq = iter([None, wrong, wrong])
             with mock.patch.object(rig, "loaded_row", lambda mid: next(seq)), \
                     mock.patch.object(rig, "wait_ready", lambda *a, **k: wrong), \
@@ -207,13 +207,13 @@ class TestPinnedLoad(_Case):
 class TestLeaseGate(_Case):
     def test_benchmark_lease_on_other_cards_does_not_defer(self):
         with FakeStudioForge() as sf:
-            self.rig_server(sf, [BENCH_5090, SPEECH])
-            rig, n, _ = self.warm(make_site(endpoint=sf.url, devices=[2]))
+            self.rig_server(sf, [BENCH_A, OTHER])
+            rig, n, _ = self.warm(make_site(endpoint=sf.url, devices=[1]))
         self.assertEqual(n, 2)
 
     def test_same_lease_still_defers_an_unpinned_run(self):
         with FakeStudioForge() as sf:
-            self.rig_server(sf, [BENCH_5090])
+            self.rig_server(sf, [BENCH_A])
             rig = tf.Rig(make_site(endpoint=sf.url))
             with self.assertRaises(SystemExit) as cm, \
                     contextlib.redirect_stderr(io.StringIO()):
@@ -221,10 +221,10 @@ class TestLeaseGate(_Case):
         self.assertEqual(cm.exception.code, 6)
 
     def test_lease_on_a_pinned_card_defers_with_exit_6_and_names_the_holder(self):
-        for lease in (LANE2_3090, {"holder": "other", "kind": "other", "devices": [2, 3]}):
+        for lease in (BENCH_B, {"holder": "other", "kind": "other", "devices": [1, 2]}):
             with self.subTest(holder=lease["holder"]), FakeStudioForge() as sf:
-                self.rig_server(sf, [BENCH_5090, lease])
-                rig = tf.Rig(make_site(endpoint=sf.url, devices=[2]))
+                self.rig_server(sf, [BENCH_A, lease])
+                rig = tf.Rig(make_site(endpoint=sf.url, devices=[1]))
                 err = io.StringIO()
                 with self.assertRaises(SystemExit) as cm, contextlib.redirect_stderr(err):
                     tf.warmup(rig.site, rig)
@@ -235,16 +235,16 @@ class TestLeaseGate(_Case):
 
     def test_lease_without_a_device_list_defers_a_pinned_run(self):
         with FakeStudioForge() as sf:
-            self.rig_server(sf, [{"holder": "crucibleforge", "kind": "benchmark"}])
-            rig = tf.Rig(make_site(endpoint=sf.url, devices=[2]))
+            self.rig_server(sf, [{"holder": "bench-a", "kind": "benchmark"}])
+            rig = tf.Rig(make_site(endpoint=sf.url, devices=[1]))
             with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
                 tf.warmup(rig.site, rig)
 
     def test_own_lease_is_not_a_blocker(self):
         with FakeStudioForge() as sf:
             self.rig_server(sf, [{"holder": tf.TF_LEASE_HOLDER, "lease_id": "L1",
-                                  "devices": [2]}])
-            rig = tf.Rig(make_site(endpoint=sf.url, devices=[2]))
+                                  "devices": [1]}])
+            rig = tf.Rig(make_site(endpoint=sf.url, devices=[1]))
             rig._lease_id = "L1"
             self.assertIsNone(rig.blocking_lease())
             rig._lease_id = None
@@ -255,22 +255,22 @@ class TestLeaseGate(_Case):
             self.rig_server(sf, [])
             sf.route("POST", "/api/leases", 409,
                      {"error": {"code": "lease_conflict",
-                                "studioforge": {"lease": {"holder": "bench-lane-2"}}}})
-            rig = tf.Rig(make_site(endpoint=sf.url, devices=[2]))
+                                "studioforge": {"lease": {"holder": "bench-b"}}}})
+            rig = tf.Rig(make_site(endpoint=sf.url, devices=[1]))
             err = io.StringIO()
             with self.assertRaises(SystemExit) as cm, contextlib.redirect_stderr(err):
                 tf.warmup(rig.site, rig)
         self.assertEqual(cm.exception.code, 6)
-        self.assertIn("bench-lane-2", err.getvalue())
+        self.assertIn("bench-b", err.getvalue())
 
     def test_key_without_lease_rights_runs_pinned_without_a_lease(self):
         with FakeStudioForge() as sf:
             self.rig_server(sf, [])
             sf.route("POST", "/api/leases", 403, {"error": {"code": "forbidden"}})
             with contextlib.redirect_stderr(io.StringIO()) as err:
-                rig, n, _ = self.warm(make_site(endpoint=sf.url, devices=[2]))
+                rig, n, _ = self.warm(make_site(endpoint=sf.url, devices=[1]))
             load = bodies(sf, "POST", "/api/models/vendor%2Fm/load")
-        self.assertEqual(load[0]["devices"], [2])
+        self.assertEqual(load[0]["devices"], [1])
         self.assertIn("without one", err.getvalue())
 
 
@@ -285,11 +285,11 @@ class TestRunReleasesTheLease(g._RunCase):
             sf.route("GET", "/api/leases", 200, {"leases": []})
             sf.route("GET", "/v1/models", 200, {"data": [{"id": "vendor/m"}]})
             sf.route("GET", "/api/status", 200, {"loaded": []})
-            sf.route("POST", "/api/leases", 200, {"lease_id": "L1", "devices": [2]})
+            sf.route("POST", "/api/leases", 200, {"lease_id": "L1", "devices": [1]})
             sf.route("DELETE", "/api/leases/L1", 200, {})
             sf.route("POST", "/api/models/", 507,
                      {"error": {"code": "insufficient_vram", "message": "no"}}, exact=False)
-            rc, err = self.run_cmd(self.site(endpoint=sf.url, devices=[2]))
+            rc, err = self.run_cmd(self.site(endpoint=sf.url, devices=[1]))
             seen = paths(sf)
         self.assertEqual(rc, 1)
         self.assertIn(("POST", "/api/leases"), seen)
@@ -298,12 +298,12 @@ class TestRunReleasesTheLease(g._RunCase):
 
     def test_lease_is_released_after_a_normal_run(self):
         with FakeStudioForge() as sf:
-            sf.route("GET", "/api/leases", 200, {"leases": [BENCH_5090]})
+            sf.route("GET", "/api/leases", 200, {"leases": [BENCH_A]})
             sf.route("GET", "/v1/models", 200, {"data": [{"id": "vendor/m"}]})
             sf.route("GET", "/api/status", 200, {"loaded": [READY]})
-            sf.route("POST", "/api/leases", 200, {"lease_id": "L1", "devices": [2]})
+            sf.route("POST", "/api/leases", 200, {"lease_id": "L1", "devices": [1]})
             sf.route("DELETE", "/api/leases/L1", 200, {})
-            rc, err = self.run_cmd(self.site(endpoint=sf.url, devices=[2]))
+            rc, err = self.run_cmd(self.site(endpoint=sf.url, devices=[1]))
             seen = paths(sf)
         self.assertEqual(rc, 0, err)
         self.assertEqual(self.translated, ["ja", "ja"])
@@ -311,9 +311,9 @@ class TestRunReleasesTheLease(g._RunCase):
 
 
 class TestPlacementOptions(_Case):
-    """`devices = [2, 3]`: GPU 2, or GPU 3 when 2 is taken or too small. The
-    card the nightly was pinned to is shared with a benchmark lane that holds
-    it for hours; with one option every such night was a lost night."""
+    """`devices = [1, 2]`: GPU 1, or GPU 2 when 1 is taken or too small. A
+    pinned card may be shared with another tenant that holds it for hours;
+    with a single option every such run would stand down."""
 
     def warm(self, site, leases=(), lease_refused=(), no_fit=()):
         """warmup() against a scripted rig. `lease_refused` / `no_fit`: the
@@ -338,7 +338,7 @@ class TestPlacementOptions(_Case):
             if (method, path) == ("POST", "/api/leases"):
                 if body["devices"] in list(lease_refused):
                     raise refusal(409, {"error": {"code": "lease_conflict", "studioforge": {
-                        "lease": {"holder": "bench-lane-2", "devices": body["devices"]}}}})
+                        "lease": {"holder": "bench-b", "devices": body["devices"]}}}})
                 state["n"] += 1
                 return {"lease_id": "L%d" % state["n"]}
             if method == "POST" and path.endswith("/load"):
@@ -370,72 +370,72 @@ class TestPlacementOptions(_Case):
         return [b["devices"] for m, p, b in calls if m == "POST" and p.endswith(path_end)]
 
     def test_first_option_is_used_when_it_is_free(self):
-        rig, n, calls, _ = self.warm(make_site(devices=[2, 3]), leases=[BENCH_5090])
+        rig, n, calls, _ = self.warm(make_site(devices=[1, 2]), leases=[BENCH_A])
         self.assertEqual(n, 2)
-        self.assertEqual(self.posted(calls, "/api/leases"), [[2]])
-        self.assertEqual(self.posted(calls, "/load"), [[2]])
-        self.assertEqual(rig.pinned, [2])
+        self.assertEqual(self.posted(calls, "/api/leases"), [[1]])
+        self.assertEqual(self.posted(calls, "/load"), [[1]])
+        self.assertEqual(rig.pinned, [1])
 
     def test_second_option_when_the_first_card_is_leased(self):
-        rig, n, calls, _ = self.warm(make_site(devices=[2, 3]),
-                                     leases=[BENCH_5090, LANE2_3090], lease_refused=[[2]])
+        rig, n, calls, _ = self.warm(make_site(devices=[1, 2]),
+                                     leases=[BENCH_A, BENCH_B], lease_refused=[[1]])
         self.assertEqual(n, 2)
-        self.assertEqual(self.posted(calls, "/load"), [[3]])       # never GPU 2
-        self.assertEqual(rig.pinned, [3])
+        self.assertEqual(self.posted(calls, "/load"), [[2]])       # never GPU 1
+        self.assertEqual(rig.pinned, [2])
 
     def test_every_option_leased_defers_and_forces_nothing(self):
-        rig, n, calls, err = self.warm(make_site(devices=[2, 3]),
-                                       leases=[LANE2_3090, SPEECH])
+        rig, n, calls, err = self.warm(make_site(devices=[1, 2]),
+                                       leases=[BENCH_B, OTHER])
         self.assertEqual(n, 6)
-        self.assertIn("bench-lane-2", err)
+        self.assertIn("bench-b", err)
         self.assertEqual(self.posted(calls, "/api/leases"), [])
         self.assertEqual(self.posted(calls, "/load"), [])
 
     def test_lease_refusals_on_every_option_defer(self):
-        rig, n, calls, err = self.warm(make_site(devices=[2, 3]),
-                                       lease_refused=[[2], [3]])
+        rig, n, calls, err = self.warm(make_site(devices=[1, 2]),
+                                       lease_refused=[[1], [2]])
         self.assertEqual(n, 6)
         self.assertEqual(self.posted(calls, "/load"), [])
         self.assertTrue(all(b.get("force") is False for m, p, b in calls
                             if (m, p) == ("POST", "/api/leases")))
 
     def test_an_option_that_cannot_hold_the_model_is_passed_over(self):
-        rig, n, calls, err = self.warm(make_site(devices=[2, 3], concurrency=2),
-                                       no_fit=[[2]])
+        rig, n, calls, err = self.warm(make_site(devices=[1, 2], concurrency=2),
+                                       no_fit=[[1]])
         self.assertEqual(n, 2)
-        self.assertEqual(self.posted(calls, "/load"), [[2], [2], [3]])   # 2 slots, 1 slot, next card
-        self.assertEqual(rig.pinned, [3])
-        self.assertIn("does not fit on GPU [2]", err)
+        self.assertEqual(self.posted(calls, "/load"), [[1], [1], [2]])   # 2 slots, 1 slot, next card
+        self.assertEqual(rig.pinned, [2])
+        self.assertIn("does not fit on GPU [1]", err)
         released = [p for m, p, b in calls if m == "DELETE"]
-        self.assertEqual(released, ["/api/leases/L1"])              # GPU 2 handed back
+        self.assertEqual(released, ["/api/leases/L1"])              # GPU 1 handed back
 
     def test_nothing_fits_anywhere_is_an_error_not_a_wider_placement(self):
-        rig, n, calls, _ = self.warm(make_site(devices=[2, 3], concurrency=1),
-                                     no_fit=[[2], [3]])
+        rig, n, calls, _ = self.warm(make_site(devices=[1, 2], concurrency=1),
+                                     no_fit=[[1], [2]])
         self.assertTrue(str(n).startswith("error: load failed"), n)
-        self.assertEqual(self.posted(calls, "/load"), [[2], [3]])
+        self.assertEqual(self.posted(calls, "/load"), [[1], [2]])
 
     def test_cards_listed_together_are_one_option(self):
-        rig, n, calls, _ = self.warm(make_site(devices=[[3, 2]]))
-        self.assertEqual(self.posted(calls, "/api/leases"), [[2, 3]])
-        self.assertEqual(self.posted(calls, "/load"), [[2, 3]])
+        rig, n, calls, _ = self.warm(make_site(devices=[[2, 1]]))
+        self.assertEqual(self.posted(calls, "/api/leases"), [[1, 2]])
+        self.assertEqual(self.posted(calls, "/load"), [[1, 2]])
 
     def test_once_settled_only_the_chosen_card_matters(self):
-        rig = tf.Rig(make_site(devices=[2, 3]))
-        rig._active, rig._lease_id = [3], "L1"
-        mine = {"lease_id": "L1", "holder": "transforge-run", "devices": [3]}
+        rig = tf.Rig(make_site(devices=[1, 2]))
+        rig._active, rig._lease_id = [2], "L1"
+        mine = {"lease_id": "L1", "holder": "transforge-run", "devices": [2]}
         with mock.patch.object(rig, "touch_lease", lambda: None):
-            with mock.patch.object(rig, "leases", lambda: [mine, LANE2_3090]):
+            with mock.patch.object(rig, "leases", lambda: [mine, BENCH_B]):
                 self.assertIsNone(rig.blocking_lease())
-            with mock.patch.object(rig, "leases", lambda: [mine, SPEECH]):
-                self.assertEqual(rig.blocking_lease()["holder"], "speechforge")
+            with mock.patch.object(rig, "leases", lambda: [mine, OTHER]):
+                self.assertEqual(rig.blocking_lease()["holder"], "audio-svc")
 
     def test_config_values(self):
-        site = tf.SiteConfig("t", {"devices": [3, 2, 2]}, {"model": "m"})
-        self.assertEqual(site.device_options, [[3], [2]])            # order kept
-        self.assertEqual(make_site(devices=[[0, 1], 2]).device_options, [[0, 1], [2]])
-        self.assertEqual(make_site(devices=[2]).device_options, [[2]])
-        for bad in ([[]], [[2, "3"]], [2, [True]], [[2], -1]):
+        site = tf.SiteConfig("t", {"devices": [2, 1, 1]}, {"model": "m"})
+        self.assertEqual(site.device_options, [[2], [1]])            # order kept
+        self.assertEqual(make_site(devices=[[3, 4], 1]).device_options, [[3, 4], [1]])
+        self.assertEqual(make_site(devices=[1]).device_options, [[1]])
+        for bad in ([[]], [[1, "2"]], [1, [True]], [[1], -1]):
             with self.subTest(bad=bad), self.assertRaises(SystemExit), \
                     contextlib.redirect_stderr(io.StringIO()):
                 make_site(devices=bad)
@@ -446,8 +446,8 @@ class TestConfig(unittest.TestCase):
         self.assertIsNone(make_site().devices)
 
     def test_site_value_overrides_defaults_and_empty_list_unsets(self):
-        self.assertEqual(tf.SiteConfig("t", {"devices": [3, 2, 2]}, {"model": "m"}).devices, [2, 3])
-        self.assertIsNone(tf.SiteConfig("t", {"devices": [2]}, {"devices": []}).devices)
+        self.assertEqual(tf.SiteConfig("t", {"devices": [2, 1, 1]}, {"model": "m"}).devices, [1, 2])
+        self.assertIsNone(tf.SiteConfig("t", {"devices": [1]}, {"devices": []}).devices)
 
     def test_bad_values_are_refused(self):
         for bad in ("2", [True], [-1], ["2"], 2):
@@ -457,7 +457,7 @@ class TestConfig(unittest.TestCase):
 
     def test_not_allowed_with_the_openai_backend(self):
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
-            make_site(backend="openai", devices=[2])
+            make_site(backend="openai", devices=[1])
 
 
 if __name__ == "__main__":
