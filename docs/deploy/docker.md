@@ -15,7 +15,7 @@ docker compose -f deploy/compose/compose.yml run --rm app status --all
 The first command writes `deploy/compose/config/config.toml` from a template
 whose `endpoint` is your LLM server (see below) and which has one site,
 `example`, rooted at `/sites/example`. Edit that file to match your site
-(`content_dirs`, `languages`, `model`, ...; see the README's Config reference),
+(`content_dirs`, `languages`, `model`, ...; see the Config reference in docs/reference.md),
 then:
 
 ```bash
@@ -63,7 +63,7 @@ None. TransForge opens no listening socket (it is a client of your LLM server).
 compose file adds `host-gateway` for Linux engines). The server must listen on
 an address the container can reach, not only on the host's `127.0.0.1`.
 TransForge is written against a StudioForge/llama.cpp server; see "Warmup,
-concurrency, leases" in the README for the endpoints it uses.
+concurrency, leases" in docs/reference.md for the endpoints it uses.
 
 ## Running commands
 
@@ -75,7 +75,7 @@ echo "Thanks for reading." | docker compose -f deploy/compose/compose.yml run --
 ```
 
 A first argument that is not an executable is treated as a `transforge`
-subcommand. Exit codes are TransForge's own (README, "Exit codes").
+subcommand. Exit codes are TransForge's own (docs/reference.md, "Exit codes").
 
 ## Scheduled runs (optional)
 
