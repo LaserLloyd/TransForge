@@ -71,16 +71,18 @@ You should see each page listed as current, stale or missing, then the new `*.ja
 
 As of December 2026, checked against each product's own documentation.
 
-| | TransForge | DeepL API | Weblate | Crowdin |
-|---|---|---|---|---|
-| Where it runs | Your machine, calling a model server you run | DeepL's hosted endpoints | Self-hosted (Docker, packages, Kubernetes, source) | Crowdin's own platform, on AWS data centers |
-| Translation engine | Your local model; OpenAI-compatible API opt-in | DeepL's own | Connects to DeepL, Google Cloud Translation, Azure, and LLM services including OpenAI-compatible ones | An AI provider you choose (OpenAI, Anthropic, Azure AI or another), your own model keys, or one of 40+ machine translation engines |
-| What it handles | Markdown pages and YAML/JSON catalogs in a site tree | Text and whole documents | Many file formats, including Markdown, MDX and HTML | Many file formats, Markdown documentation included |
-| Setup | One config file, one command line tool | An API key and your own code | A server to install and run | An account synced with your GitHub repository; translations come back as a pull request |
+| | TransForge | DeepL API | Weblate | Crowdin | [Co-op Translator](https://github.com/Azure/co-op-translator) |
+|---|---|---|---|---|---|
+| Where it runs | Your machine, calling a model server you run | DeepL's hosted endpoints | Self-hosted (Docker, packages, Kubernetes, source) | Crowdin's own platform, on AWS data centers | Your machine or GitHub Actions, calling a model service |
+| Translation engine | Your local model; OpenAI-compatible API opt-in | DeepL's own | Connects to DeepL, Google Cloud Translation, Azure, and LLM services including OpenAI-compatible ones | An AI provider you choose (OpenAI, Anthropic, Azure AI or another), your own model keys, or one of 40+ machine translation engines | Azure OpenAI, OpenAI or Anthropic |
+| What it handles | Markdown pages and YAML/JSON catalogs in a site tree | Text and whole documents | Many file formats, including Markdown, MDX and HTML | Many file formats, Markdown documentation included | Markdown and Jupyter notebooks; text inside images with Azure AI Vision |
+| Setup | One config file, one command line tool | An API key and your own code | A server to install and run | An account synced with your GitHub repository; translations come back as a pull request | A pip package, a model API key and one command line tool |
+| After the source text changes | Re-translates only the changed sections, blocks and fields; hand corrections stay | Not found in the pages we read | Marks the translation of a changed string as needing a rewrite | For each changed string you choose to keep its translations, or they are deleted | Finds stale files and, by default, retranslates the whole changed file |
+| Checks on the result | Headings, code, links, images and numbers; a page that fails is flagged and never called current | Not found in the pages we read | Quality checks on each string | QA checks, such as tags, placeholders and numbers | `co-op-review` checks structure, code literals and local links |
 
 DeepL is the better choice when you want its translation quality with no server of your own. Weblate is the better choice when several people translate and review in a shared web interface. Crowdin is the better choice when you want a localization platform that is run for you and synced with your GitHub repository. TransForge fits when one person or team owns the site files and wants a local model to keep every language in step.
 
-[Co-op Translator](https://github.com/Azure/co-op-translator) does a similar job from the command line or GitHub Actions: it detects changed source content and updates stale translations of Markdown and Jupyter notebooks, with Azure OpenAI, OpenAI or Anthropic as the model. It is the better choice when one of those is the model you use. By default it retranslates a changed file as a whole; TransForge re-translates the changed sections.
+Co-op Translator does a similar job from the command line or GitHub Actions, and is the better choice when Azure OpenAI, OpenAI or Anthropic is the model you use.
 
 ## License and contact
 
