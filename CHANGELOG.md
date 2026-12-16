@@ -13,6 +13,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
   English already has is untouched.
 
 ### Fixed (after the first live run of "English leads")
+- A page whose only structure problem is a link the English no longer has, sitting in
+  the copy's own frontmatter text, fails at once with the field named (`/specialists/...`)
+  and "change the link in the copy by hand"; it no longer goes to the fallback model,
+  which cannot change that text either.
 - A copy's frontmatter text in fields outside `translate_fields` is kept by
   every run (it was replaced by the English page's); an English change to such
   text flags the pair for a person.

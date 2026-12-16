@@ -3476,6 +3476,45 @@ def _checked(tr, source_text, lang, reuse, info=None, own=None):
     return res
 
 
+ADDRESS_PROBLEM_PREFIX = "address not in the English page: "
+
+
+def own_text_address_problem(problems, own):
+    """-> a message for a person when EVERY problem is an address that the
+    copy's own frontmatter text already carries (text the tool never
+    rewrites, see merge_own_frontmatter), else None. A second model cannot fix
+    such a page: on 2026-12-16 the English About page moved a link inside
+    `specialists[].text` and twelve copies went to the fallback model every
+    hour, failing the same way, with no word on where the address was."""
+    if not problems or not own or not isinstance(own.get("fm"), dict):
+        return None
+    where = {}
+
+    def walk(node, path):
+        if isinstance(node, dict):
+            for k, v in node.items():
+                walk(v, path + [k])
+        elif isinstance(node, list):
+            for i, v in enumerate(node):
+                walk(v, path + [i])
+        elif isinstance(node, str):
+            for a in page_addresses(node):
+                where.setdefault(a, make_pointer(path))
+
+    walk(own["fm"], [])
+    found = []
+    for p in problems:
+        if not p.startswith(ADDRESS_PROBLEM_PREFIX):
+            return None
+        a = p[len(ADDRESS_PROBLEM_PREFIX):]
+        if a not in where:
+            return None
+        found.append(f"{a} in {where[a]}")
+    return ("the copy's own frontmatter text links to an address the English page "
+            "no longer has (" + "; ".join(found) + "); this tool never rewrites that "
+            "text, so no model can fix it: change the link in the copy by hand")
+
+
 def translate_with_recovery(site, rig, source_text, lang, make_translator=None,
                             log=None, reuse=None, info=None, own=None):
     """Translate one document, recovering by itself from a glossary bleed.
@@ -3543,6 +3582,9 @@ def translate_with_recovery(site, rig, source_text, lang, make_translator=None,
     if not problems:
         return out, None
     if not glossary_problems(problems):
+        kept = own_text_address_problem(problems, own)
+        if kept:
+            raise RuntimeError(kept)      # no model can fix kept text: no fallback call
         return fallback_or_raise("structural verification failed: " + "; ".join(problems))
 
     attempts = max(0, int(site.retry_on_verify_fail or 0))
