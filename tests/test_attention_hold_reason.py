@@ -33,3 +33,22 @@ class AttentionHoldReason(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AttentionLabel(unittest.TestCase):
+    """`status` names what a flagged pair waits for (2026-12-16: it said
+    "written with a number of the English still missing" over six pairs
+    flagged only for an untranslated `seo_title`)."""
+
+    def test_field_only_flag_names_the_field_not_numbers(self):
+        label = tf.attention_label({"numbers": [], "frontmatter": {"/seo_title": "h"}})
+        self.assertIn("/seo_title", label)
+        self.assertNotIn("numbers", label)
+
+    def test_numbers_flag_names_the_numbers(self):
+        self.assertIn("42", tf.attention_label({"numbers": ["42"]}))
+
+    def test_both(self):
+        label = tf.attention_label({"numbers": ["7"], "frontmatter": {"/x": "h"}})
+        self.assertIn("7", label)
+        self.assertIn("/x", label)

@@ -4266,6 +4266,22 @@ def recheck_attention(site, manifest, sources=None):
     return n
 
 
+def attention_label(att):
+    """What a flagged pair is waiting for, in a few words: missing numbers,
+    and/or frontmatter text of the copy's own whose English changed (a page
+    can be flagged for either; 2026-12-16 `status` called a field-only flag
+    "a number of the English still missing")."""
+    att = att or {}
+    parts = []
+    if att.get("numbers"):
+        parts.append("a number of the English still missing: "
+                     + ", ".join(str(x) for x in att["numbers"][:6]))
+    if att.get("frontmatter"):
+        parts.append("field the tool does not translate: "
+                     + ", ".join(sorted(att["frontmatter"])[:6]))
+    return "; ".join(parts) or "a number of the English still missing"
+
+
 def _attention_hold(entry, src_sha):
     """Reason string when a pair's number repair has been tried often enough
     for this English, else None."""
@@ -5112,9 +5128,11 @@ def cmd_status(args, sites):
         flagged = sorted((lang, rel) for (rel, lang) in rows
                          if (manifest.get(rel, lang) or {}).get("attention"))
         if flagged:
-            print(f"  -> {len(flagged)} of those were written with a number of the "
-                  "English still missing (never counted as current): "
-                  + ", ".join(f"{lang} {os.path.basename(rel)}" for lang, rel in flagged[:12])
+            print(f"  -> {len(flagged)} of those are flagged for a person (never counted "
+                  "as current): "
+                  + ", ".join(f"{lang} {os.path.basename(rel)} ("
+                              + attention_label((manifest.get(rel, lang) or {}).get("attention"))
+                              + ")" for lang, rel in flagged[:12])
                   + (" ..." if len(flagged) > 12 else ""))
         specs = catalog_specs(site)
         if specs:
