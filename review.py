@@ -19,7 +19,7 @@ Config (~/.config/transforge/config.toml):
     [review]
     enabled = true
     base_url = "https://api.deepseek.com"   # OpenAI-compatible root
-    model = "deepseek-v4-flash"
+    model = "deepseek-flash"
     api_key_env = "DEEPSEEK_API_KEY"        # env var NAME, value never logged
     sections = ["title","excerpt","description","plain","you_setup",
                 "llm_does","llm_prompt","intro_through_tldr"]
