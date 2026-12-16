@@ -4230,9 +4230,18 @@ def _attention_hold(entry, src_sha):
     att = (entry or {}).get("attention") or {}
     if att and entry.get("src_sha") == src_sha \
             and int(att.get("tries", 0)) >= ATTENTION_MAX_TRIES:
-        return ("numbers still missing after " + str(att.get("tries")) + " tries ("
-                + ", ".join(str(x) for x in (att.get("numbers") or [])[:8])
-                + "); needs a person (fix the page, or `repair --files`)")
+        nums = [str(x) for x in (att.get("numbers") or [])[:8]]
+        fm = sorted(att.get("frontmatter") or {})[:10]
+        why = []
+        if nums:
+            why.append("numbers still missing (" + ", ".join(nums) + ")")
+        if fm:
+            why.append("English frontmatter this tool does not translate changed ("
+                       + ", ".join(fm) + "): translate it by hand in the copy")
+        if not why:
+            why.append("numbers still missing")
+        return ("; ".join(why) + " after " + str(att.get("tries"))
+                + " tries; needs a person (fix the page, or `repair --files`)")
     return None
 
 
