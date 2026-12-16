@@ -39,7 +39,7 @@ TransForge keeps a static website translated into many languages, using a transl
 You need a model server that speaks the OpenAI-style `/v1` API (for example a StudioForge or llama.cpp server). Python 3.11 or newer; `uv` fetches one if needed.
 
 ```bash
-uv tool install git+https://github.com/LaserLloyd/TransForge
+uv tool install git+https://github.com/LaserLloyd/TransForge   # scrub-ok: public repo URL
 transforge init                  # writes ~/.config/transforge/config.toml
 $EDITOR ~/.config/transforge/config.toml   # set endpoint, model, and your site's root and languages
 export TRANSFORGE_LLM_API_KEY=...          # only if your server wants a key
