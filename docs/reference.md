@@ -583,7 +583,7 @@ ja = "途中で切れた回答"
   term; an ending after a fixed form in the output ("Antwort" + "en") is not a
   loss. Terms inside code, HTML comments, tags and addresses are not prose and
   are neither protected nor checked. A glossary in which two terms have the same
-  fixed form for a language is refused. A page or string that failed this check
+  fixed form for a language, like any bad glossary file, is ignored for that site with one warning line in `run` and `status`. A page or string that failed this check
   is not tried again until its English or the glossary changes (`--force --files`
   retries a page).
 - **Changes.** Nothing is recorded per page: a page, section, field or string is
