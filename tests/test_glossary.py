@@ -37,7 +37,7 @@ sys.modules["transforge_gl"] = tf
 _spec.loader.exec_module(tf)
 
 GLOSSARY = """\
-keep = ["MakoBench", "NSFW+", "VRAM", "Q8_0", "llama.cpp"]
+keep = ["AcmeBench", "Acme+", "VRAM", "Q8_0", "llama.cpp"]
 
 [translate."cut-off answer"]
 de = "abgebrochene Antwort"
@@ -45,7 +45,7 @@ ja = "途中で切れた回答"
 """
 
 FILL = "<p>" + "これは長さを満たすための段落です。" * 12 + "</p>"
-COMMENT = "<!-- editor note: MakoBench cut-off answer\n\n<h2>not a heading</h2>\nVRAM -->"
+COMMENT = "<!-- editor note: AcmeBench cut-off answer\n\n<h2>not a heading</h2>\nVRAM -->"
 
 
 def write(path, text):
@@ -119,7 +119,7 @@ class TestGlossaryFile(Base):
     def test_loads_keep_and_fixed_forms_per_language(self):
         g = self.site().glossary
         self.assertEqual(g.terms("de")["cut-off answer"], "abgebrochene Antwort")
-        self.assertEqual(g.terms("de")["MakoBench"], "MakoBench")
+        self.assertEqual(g.terms("de")["AcmeBench"], "AcmeBench")
         self.assertNotIn("cut-off answer", g.terms("fr"))     # no fixed form for fr
 
     def test_no_glossary_key_means_no_glossary(self):
@@ -135,11 +135,11 @@ class TestGlossaryFile(Base):
 
     def test_whole_words_only_and_not_in_code_tags_or_addresses(self):
         g = self.site().glossary
-        text = ('<p>MakoBench, the MakoBenchmark, <code>VRAM</code> and VRAM; '
-                'NSFW+ rows. <a href="/MakoBench/" title="VRAM">Q8_0</a> '
+        text = ('<p>AcmeBench, the AcmeBenchmark, <code>VRAM</code> and VRAM; '
+                'Acme+ rows. <a href="/AcmeBench/" title="VRAM">Q8_0</a> '
                 'https://x.example/llama.cpp</p>')
         self.assertEqual(g.count(text, "ja"),
-                         {"MakoBench": 1, "VRAM": 1, "NSFW+": 1, "Q8_0": 1})
+                         {"AcmeBench": 1, "VRAM": 1, "Acme+": 1, "Q8_0": 1})
 
 
 class TestComments(unittest.TestCase):
@@ -192,13 +192,13 @@ class TestProtect(Base):
         return f"---\ntitle: {title}\n---\n\n{body}\n{FILL}\n"
 
     def test_a_term_the_model_renames_is_put_back(self):
-        src = self.page("<p>MakoBench shows VRAM and Q8_0 rows.</p>")
-        out, rig = self.translate(src, mangle={"MakoBench": "マコ", "VRAM": "ビデオ"})
-        self.assertIn("MakoBench", out)
+        src = self.page("<p>AcmeBench shows VRAM and Q8_0 rows.</p>")
+        out, rig = self.translate(src, mangle={"AcmeBench": "マコ", "VRAM": "ビデオ"})
+        self.assertIn("AcmeBench", out)
         self.assertIn("VRAM", out)
         self.assertNotIn("マコ", out)
         # the same model WITHOUT a glossary does rename it
-        out2, _ = self.translate(src, mangle={"MakoBench": "マコ"}, glossary="")
+        out2, _ = self.translate(src, mangle={"AcmeBench": "マコ"}, glossary="")
         self.assertIn("マコ", out2)
 
     def test_a_fixed_translation_is_pasted_in(self):
@@ -214,15 +214,15 @@ class TestProtect(Base):
         self.assertNotIn("abgebrochene", out)
 
     def test_a_dropped_term_fails_verification(self):
-        src = self.page("<p>MakoBench shows a result that is long enough here.</p>")
+        src = self.page("<p>AcmeBench shows a result that is long enough here.</p>")
         with self.assertRaises(RuntimeError) as cm:
             self.translate(src, drop=(r"<tfspan[^>]*>.*?</tfspan>",))
-        self.assertIn("glossary term MakoBench", str(cm.exception))
+        self.assertIn("glossary term AcmeBench", str(cm.exception))
 
     def test_frontmatter_terms_are_protected_field_by_field(self):
-        src = self.page("<p>Body text of the page.</p>", title='"MakoBench and cut-off answer"')
-        out, rig = self.translate(src, mangle={"MakoBench": "マコ", "cut-off answer": "x"})
-        self.assertIn("MakoBench and 途中で切れた回答", out.replace("訳:", ""))
+        src = self.page("<p>Body text of the page.</p>", title='"AcmeBench and cut-off answer"')
+        out, rig = self.translate(src, mangle={"AcmeBench": "マコ", "cut-off answer": "x"})
+        self.assertIn("AcmeBench and 途中で切れた回答", out.replace("訳:", ""))
         self.assertNotIn("マコ", out)
 
     def test_frontmatter_terms_are_protected_on_the_json_path(self):
@@ -232,7 +232,7 @@ class TestProtect(Base):
                     self.sent.append(messages[1]["content"])
                     body = messages[1]["content"].split(":", 1)[1].strip().strip('"')
                     import json as _j
-                    out = _j.dumps({"title": "訳:" + body.replace("MakoBench", "マコ")},
+                    out = _j.dumps({"title": "訳:" + body.replace("AcmeBench", "マコ")},
                                    ensure_ascii=False)
                     return {"choices": [{"message": {"content": out},
                                          "finish_reason": "stop"}]}
@@ -240,16 +240,16 @@ class TestProtect(Base):
 
         site = self.site(prompt_template="instruct")
         rig = JsonRig(site)
-        src = self.page("<p>Body text of the page.</p>", title='"MakoBench rocks"')
+        src = self.page("<p>Body text of the page.</p>", title='"AcmeBench rocks"')
         out = tf.Translator(site, rig).translate_document(src, "ja")
-        self.assertIn("MakoBench rocks", out)
+        self.assertIn("AcmeBench rocks", out)
         self.assertNotIn("マコ", out)
 
     def test_a_string_keeps_its_terms_and_a_lost_one_keeps_the_english(self):
         site = self.site()
-        text = "MakoBench scores on VRAM"
-        out = tf.translate_string(site, FakeRig(site, {"MakoBench": "マコ"}), text, "ja")
-        self.assertIn("MakoBench", out)
+        text = "AcmeBench scores on VRAM"
+        out = tf.translate_string(site, FakeRig(site, {"AcmeBench": "マコ"}), text, "ja")
+        self.assertIn("AcmeBench", out)
         self.assertNotIn("マコ", out)
         with self.assertRaises(tf.StringVerifyFailed) as cm:
             tf.translate_string(site, FakeRig(site, drop=(r"\{G\d+:[^}]*\}",)), text, "ja")
@@ -274,7 +274,7 @@ class TestChange(Base):
         super().setUp()
         self._rig = tf.Rig
         self.addCleanup(lambda: setattr(tf, "Rig", self._rig))
-        write(os.path.join(self.root, "glossary.toml"), 'keep = ["MakoBench"]\n')
+        write(os.path.join(self.root, "glossary.toml"), 'keep = ["AcmeBench"]\n')
         self.a = "content/projects/a.md"
         self.b = "content/projects/b.md"
         filler = FILL
@@ -351,6 +351,160 @@ class TestCatalogChange(Base):
             doc = yaml.safe_load(f)
         self.assertIn("途中で切れた回答", doc["strings"]["/b/t"]["text"])
         self.assertEqual(tf.catalog_pending(site, ["ja"]), 0)
+
+
+class TestOnlyWhatLacksTheTerm(Base):
+    """Turning a glossary on must not mark a copy that already carries the term."""
+
+    def setUp(self):
+        super().setUp()
+        self._rig = tf.Rig
+        self.addCleanup(lambda: setattr(tf, "Rig", self._rig))
+        write(os.path.join(self.root, "glossary.toml"), "keep = []\n")
+        self.rel = "content/projects/a.md"
+        self.src = (f"---\ntitle: \"A\"\n---\n\n{FILL}\n\n<h2>One</h2>\n<p>AcmeBench is here.</p>\n\n"
+                    "<h2>Two</h2>\n<p>AcmeBench again.</p>\n")
+        write(os.path.join(self.root, self.rel), self.src)
+
+    def run_cmd(self, site, mangle=None, **kw):
+        self.rigs = getattr(self, "rigs", [])
+        tf.Rig = lambda s: self.rigs.append(FakeRig(s, mangle)) or self.rigs[-1]
+        base = dict(site="t", langs=["ja"], files=None, force=False, dry_run=False,
+                    workers=1, no_warmup=True, limit=None, verbose=False, all=False,
+                    follow_english=False)
+        base.update(kw)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            rc = tf.cmd_run(argparse.Namespace(**base), {"t": site})
+        return rc, buf.getvalue()
+
+    def sent(self):
+        return [s for r in self.rigs for s in r.sent]
+
+    def test_a_copy_that_already_has_the_term_stays_current(self):
+        self.run_cmd(self.site())
+        write(os.path.join(self.root, "glossary.toml"), 'keep = ["AcmeBench"]\n')
+        site = self.site()
+        n0 = len(self.sent())
+        rc, out = self.run_cmd(site)
+        self.assertIn("nothing to do", out)
+        self.assertEqual(self.sent()[n0:], [])
+        self.assertEqual(tf.classify(site, tf.Manifest("t"), self.rel, "ja")[0], "CURRENT")
+
+    def test_only_the_section_that_lacks_it_is_redone(self):
+        self.run_cmd(self.site())
+        sib = os.path.join(self.root, tf.sibling_path(self.rel, "ja"))
+        write(sib, tf.read_text(sib).replace("AcmeBench is here", "ベンチ is here"))
+        # (a hand edit of the copy: protected, followed under follow_english)
+        write(os.path.join(self.root, "glossary.toml"), 'keep = ["AcmeBench"]\n')
+        site = self.site(follow_english=True)
+        n0 = len(self.sent())
+        rc, out = self.run_cmd(site, follow_english=True)
+        new = self.sent()[n0:]
+        self.assertEqual(len(new), 1, (new, out))
+        self.assertIn("is here", new[0])
+        self.assertNotIn("again", new[0])
+        self.assertIn("訳:AcmeBench again.", tf.read_text(sib))
+
+    def test_a_hand_edited_copy_that_has_the_term_is_not_stale(self):
+        self.run_cmd(self.site())
+        sib = os.path.join(self.root, tf.sibling_path(self.rel, "ja"))
+        write(sib, tf.read_text(sib).replace("訳:AcmeBench again.", "手で直した AcmeBench"))
+        write(os.path.join(self.root, "glossary.toml"), 'keep = ["AcmeBench"]\n')
+        self.assertEqual(tf.classify(self.site(), tf.Manifest("t"), self.rel, "ja")[0],
+                         "EDITED")
+
+    def test_a_locked_catalog_string_and_one_with_the_term_are_left_alone(self):
+        write(os.path.join(self.root, "c/s.yaml"),
+              yaml.safe_dump({"a": {"t": "AcmeBench rows"}, "b": {"t": "AcmeBench cols"}}))
+        spec = {"catalogs": [{"source": "c/s.yaml", "out": "c/s.{lang}.yaml",
+                              "select": ["/*/t"]}], "content_dirs": []}
+        site = self.site(**spec)
+        tf.run_catalogs(site, FakeRig(site), ["ja"])
+        out = os.path.join(self.root, "c/s.ja.yaml")
+        doc = yaml.safe_load(tf.read_text(out))
+        doc["strings"]["/b/t"] = {"src": "old", "text": "手直し", "lock": True}
+        write(out, yaml.safe_dump(doc, allow_unicode=True))
+        write(os.path.join(self.root, "glossary.toml"), 'keep = ["AcmeBench"]\n')
+        site = self.site(**spec)
+        st = tf.catalog_state(site, site and tf.catalog_specs(site)[0], "ja")
+        self.assertEqual(st["pending"], [])         # /a/t carries the term; /b/t is locked
+        self.assertEqual(st["locked_stale"], ["/b/t"])
+
+
+class TestCommentRangesFollowCode(unittest.TestCase):
+    PAGE = ("<p>Write `<!--` to open a comment.</p>\n\n<h2>A</h2>\n<p>a</p>\n\n"
+            "<h2>B</h2>\n<p>b</p>")
+
+    def test_an_opener_in_code_is_no_comment(self):
+        self.assertEqual(len(tf.h2_sections(self.PAGE)), 3)
+
+    def test_an_opener_in_a_fence_or_pre_is_no_comment(self):
+        for code in ("```\n<!--\n```", "<pre><code>&lt;!--\n<!--</code></pre>"):
+            page = f"<p>x</p>\n\n{code}\n\n<h2>A</h2>\n<p>a</p>\n\n<h2>B</h2>\n<p>b</p>"
+            self.assertEqual(len(tf.h2_sections(page)), 3, code)
+
+    def test_split_chunks_cuts_there_too(self):
+        site = tf.SiteConfig("t", {}, {"max_chunk_chars": 40})
+        tr = tf.Translator(site, None)
+        self.assertEqual(len(tr.split_chunks(self.PAGE)), 3)
+
+    def test_a_real_comment_still_holds_its_heading(self):
+        page = "<p>x</p>\n<!--\n<h2>no</h2>\n-->\n<h2>A</h2>\n<p>a</p>"
+        self.assertEqual(len(tf.h2_sections(page)), 2)
+
+
+class TestFailuresThatWouldRepeat(Base):
+    def test_one_form_for_two_terms_is_refused(self):
+        write(os.path.join(self.root, "glossary.toml"),
+              'keep = ["VRAM"]\n[translate."video memory"]\nja = "VRAM"\n')
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            self.site()
+
+    def test_a_term_in_a_field_that_is_not_translated_is_not_checked(self):
+        site = self.site()
+        src = ('---\ntitle: "T"\ntags: ["cut-off answer"]\n---\n\n<p>Plain text.</p>\n' + FILL)
+        out = src.replace("Plain text.", "訳:Plain text.")
+        self.assertEqual(tf.verify_structure(src, out, "ja", site)[:0], [])
+        self.assertFalse([p for p in tf.verify_structure(src, out, "ja", site)
+                          if "glossary term" in p])
+
+    def test_an_ending_after_a_fixed_form_is_not_a_loss(self):
+        site = self.site()
+        self.assertEqual(tf.glossary_lost(site, "two cut-off answers", "zwei abgebrochene Antworten", "de"), [])
+        self.assertEqual(tf.glossary_lost(site, "the cut-off answer", "die Antwort", "de"),
+                         [("cut-off answer", 1, 0)])
+
+    def test_a_page_that_failed_the_glossary_waits_for_a_change(self):
+        rel = "content/projects/a.md"
+        write(os.path.join(self.root, rel),
+              f"---\ntitle: \"A\"\n---\n\n<p>AcmeBench is here.</p>\n{FILL}\n")
+        rigs = []
+        orig = tf.Rig
+        tf.Rig = lambda s: rigs.append(FakeRig(s, drop=(r"<tfspan[^>]*>.*?</tfspan>",))) or rigs[-1]
+        self.addCleanup(lambda: setattr(tf, "Rig", orig))
+
+        def run(site, **kw):
+            base = dict(site="t", langs=["ja"], files=None, force=False, dry_run=False,
+                        workers=1, no_warmup=True, limit=None, verbose=False, all=False,
+                        follow_english=False)
+            base.update(kw)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                rc = tf.cmd_run(argparse.Namespace(**base), {"t": site})
+            return rc, buf.getvalue()
+
+        site = self.site()
+        rc, out = run(site)
+        self.assertEqual(rc, 1, out)
+        n = sum(len(r.sent) for r in rigs)
+        self.assertGreater(n, 0)
+        rc, out = run(site)
+        self.assertEqual(sum(len(r.sent) for r in rigs), n, out)    # not tried again
+        self.assertIn("waits for a change", out)
+        write(os.path.join(self.root, "glossary.toml"), GLOSSARY.replace('"VRAM", ', ""))
+        run(self.site())
+        self.assertGreater(sum(len(r.sent) for r in rigs), n)       # glossary changed: tried again
 
 
 if __name__ == "__main__":

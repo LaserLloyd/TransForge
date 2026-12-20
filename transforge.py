@@ -405,12 +405,15 @@ def parse_devices(site_name, raw):
 _WORD_CH = "A-Za-z0-9_"
 
 
-def _edge_pattern(text):
-    """`text` as a regex, whole-word only where its edge is a word character."""
+def _edge_pattern(text, trailing=True):
+    """`text` as a regex, whole-word only where its edge is a word character.
+    `trailing=False`: no word boundary after it -- a fixed form is pasted in by
+    the tool, so an ending the language adds after it ("Antwort" + "en") is
+    grammar, not a loss."""
     pat = re.escape(text)
     if re.match(rf"[{_WORD_CH}]", text[0]):
         pat = rf"(?<![{_WORD_CH}])" + pat
-    if re.match(rf"[{_WORD_CH}]", text[-1]):
+    if trailing and re.match(rf"[{_WORD_CH}]", text[-1]):
         pat += rf"(?![{_WORD_CH}])"
     return pat
 
@@ -441,6 +444,14 @@ class Glossary:
                 for m in tr.values()):
             die(f"glossary {path}: each [translate.\"term\"] table maps a language "
                 "code to the fixed translation (a non-empty string)")
+        langs = {l for m in tr.values() for l in m}
+        for lang in sorted(langs):
+            forms = {}
+            for term, form in cls(keep, tr).terms(lang).items():
+                if form in forms:
+                    die(f"glossary {path}: `{forms[form]}` and `{term}` have the same "
+                        f"form for {lang} (\"{form}\"): one form cannot stand for two terms")
+                forms[form] = term
         both = sorted(set(keep) & set(tr))
         if both:
             die(f"glossary {path}: in both `keep` and `translate`: {', '.join(both)}")
@@ -457,8 +468,8 @@ class Glossary:
                 out[term] = per[lang]
         return out
 
-    def _alternatives(self, items):
-        return "|".join(_edge_pattern(x) for x in
+    def _alternatives(self, items, trailing=True):
+        return "|".join(_edge_pattern(x, trailing) for x in
                         sorted(set(items), key=lambda x: (-len(x), x)))
 
     def regex(self, lang, code=True, side="src"):
@@ -477,7 +488,7 @@ class Glossary:
                 rx = re.compile(
                     lead + r"|(?P<skip><[A-Za-z/][^<>]*>|\]\([^()\s]*\)"
                     r"|https?://[^\s<>\"')]+)"
-                    r"|(?P<g>" + self._alternatives(hits) + ")", re.S)
+                    r"|(?P<g>" + self._alternatives(hits, side == "src") + ")", re.S)
             self._rx[key] = rx
         return self._rx[key]
 
@@ -512,6 +523,38 @@ def glossary_lost(site, src, out, lang, code=True):
 
 
 GLOSSARY_LOST_PREFIX = "glossary term lost or altered: "
+
+
+def glossary_view(site, text):
+    """The part of a page the tool translates: the frontmatter fields in
+    `translate_fields` and the body. A term in a field that is copied through
+    in English is not the translation's to carry."""
+    fm_text, body = split_frontmatter(text)
+    if fm_text is None:
+        return text
+    fm = _fm_dict(fm_text)
+    fields = [_field_text(fm[k]) for k in site.translate_fields if k in fm]
+    return "\n\n".join(fields + [body])
+
+
+def glossary_failure(exc):
+    """True for a failure that a retry cannot fix: the glossary check failed
+    where the model is deterministic enough to fail the same way again."""
+    msg = str(exc)
+    return "glossary term" in msg and "injected" not in msg
+
+
+def glossary_fingerprint(site, src_sha, lang):
+    g = site.glossary
+    return sha256_text(json.dumps([src_sha, g.terms(lang) if g else {}],
+                                  sort_keys=True, ensure_ascii=False))[:16]
+
+
+def gl_lacks(site, en, copy, lang, code=True):
+    """True when `copy` carries a glossary term of `en` less often than `en`
+    does (or lacks its fixed form): the one reason the glossary makes a part
+    stale. A copy that already carries every term is left as it is."""
+    return bool(glossary_lost(site, en, copy, lang, code))
 
 
 def glossary_problem(site, src, out, lang, code=True):
@@ -809,9 +852,11 @@ def classify(site, manifest, rel_src, lang):
     # `attention`: this page was written with a number of its English still
     # missing (see _cmd_run). It is not current, whatever the hashes say.
     stale = src_sha != entry.get("src_sha") or bool(entry.get("attention"))
-    # a glossary change that touches a term this page carries: stale like an
-    # English edit (and only for the pages that contain the term)
-    if not stale and glossary_changed_terms(site, entry, src_text, lang):
+    # a copy that lacks a glossary term of its English (or the fixed form):
+    # stale like an English edit. A copy that already carries the terms is not.
+    if not stale and site.glossary and gl_lacks(
+            site, glossary_view(site, src_text), glossary_view(site, read_text(out_abs)),
+            lang):
         stale = True
     # Both at once is its own state: returning EDITED here first would mean
     # the STALE branch below is never reached, and `status` (and `report`)
@@ -1822,14 +1867,15 @@ class Translator:
         """Split at <h2 line starts; oversized chunks split again at <h3, then
         at blank lines, so no single call can truncate."""
         def split_at(text, tag):
-            lines, chunks, cur, inside = text.split("\n"), [], [], False
+            lines, chunks, cur, pos = text.split("\n"), [], [], 0
+            ranges = _comment_ranges(text)
             for line in lines:
-                if line.lstrip().startswith(tag) and cur and not inside:
+                if line.lstrip().startswith(tag) and cur and not _in_comment(ranges, pos):
                     chunks.append("\n".join(cur))
                     cur = [line]
                 else:
                     cur.append(line)
-                inside = _open_comment(line, inside)
+                pos += len(line) + 1
             if cur:
                 chunks.append("\n".join(cur))
             return chunks
@@ -2925,35 +2971,31 @@ def number_problems(src_text, out_text, lang, site):
 # every translated frontmatter field (`src_fields`). When the English changes,
 # a section whose English hash is unchanged keeps the sibling's text -- hand
 # corrections included -- and only the changed sections go to the model.
-def _open_comment(text, inside):
-    """True when `text` ends inside an HTML comment (given that it starts
-    inside one when `inside`): a heading or a blank line in there is part of
-    the comment, not a place to cut the page."""
-    pos = 0
-    while True:
-        if inside:
-            j = text.find("-->", pos)
-            if j < 0:
-                return True
-            inside, pos = False, j + 3
-        else:
-            j = text.find("<!--", pos)
-            if j < 0:
-                return False
-            inside, pos = True, j + 4
+def _comment_ranges(text):
+    """[(start, end)] of the complete HTML comments of `text`, found the way
+    mask_code_spans finds them: one pass over CODE_SPAN_RE, so a `<!--` inside
+    a code span or a fence is code, and one that never closes is no comment."""
+    return [(m.start(), m.end()) for m in CODE_SPAN_RE.finditer(text)
+            if m.group(0).startswith("<!--")]
+
+
+def _in_comment(ranges, pos):
+    """True when a cut at offset `pos` would fall inside a comment."""
+    return any(a < pos < b for a, b in ranges)
 
 
 def h2_sections(body):
     """Body text cut before every line that starts with <h2 (stripped, empty
     pieces dropped). Text before the first <h2> is the first section."""
-    out, cur, inside = [], [], False
+    out, cur, pos = [], [], 0
+    ranges = _comment_ranges(body)
     for line in body.split("\n"):
-        if line.lstrip().startswith("<h2") and cur and not inside:
+        if line.lstrip().startswith("<h2") and cur and not _in_comment(ranges, pos):
             out.append("\n".join(cur))
             cur = [line]
         else:
             cur.append(line)
-        inside = _open_comment(line, inside)
+        pos += len(line) + 1
     if cur:
         out.append("\n".join(cur))
     return [x.strip() for x in out if x.strip()]
@@ -2975,10 +3017,15 @@ _BLOCK_TAGS = ("pre", "table", "ul", "ol", "figure", "svg", "div",
 
 def text_blocks(text):
     out, cur = [], []
-    for part in (p for p in re.split(r"\n\s*\n", text) if p.strip()):
+    ranges = _comment_ranges(text)
+    end = 0
+    for part in re.split(r"(\n\s*\n)", text):
+        end += len(part)
+        if not part.strip():
+            continue
         cur.append(part)
         joined = "\n\n".join(cur)
-        if md_fence_count(joined) % 2 == 0 and not _open_comment(joined, False) and all(
+        if md_fence_count(joined) % 2 == 0 and not _in_comment(ranges, end) and all(
                 len(re.findall(rf"<{t}[\s>]", joined, re.I))
                 <= len(re.findall(rf"</{t}>", joined, re.I)) for t in _BLOCK_TAGS):
             out.append(joined.strip())
@@ -3159,14 +3206,6 @@ def _replaced_pairs(old_shas, new_shas):
     return pairs
 
 
-def _term_touch(terms):
-    """text -> True when it carries one of `terms` (whole-word, case-sensitive,
-    code not excluded: a part that merely quotes the term is redone too)."""
-    rx = (re.compile("|".join(_edge_pattern(t) for t in sorted(terms, key=len, reverse=True)))
-          if terms else None)
-    return lambda text: bool(rx and rx.search(text))
-
-
 def reuse_plan(site, entry, source_text, sibling_text, lang):
     """-> (reuse, reason). reuse = {"sections": {en_sha: text}, "blocks":
     {en_block_sha: text}, "fields": {key: value}, "prev": {en_sha: text},
@@ -3198,12 +3237,10 @@ def reuse_plan(site, entry, source_text, sibling_text, lang):
     efm_text, ebody = split_frontmatter(source_text)
     en = h2_sections(ebody)
     en_shas = [section_sha(t) for t in en]
-    # A glossary change (a term added, removed or re-worded) takes the parts
-    # that contain the term out of what is kept: they are translated again,
-    # everything else keeps its text.
-    touched = _term_touch(glossary_changed_terms(site, entry, source_text, lang))
+    # A part whose copy lacks a glossary term (or its fixed form) is not kept:
+    # it is translated again. A part that already carries every term stays.
     sections = {sha: by_sha[sha] for sha, t in zip(en_shas, en)
-                if sha in by_sha and not touched(t)}
+                if sha in by_sha and not gl_lacks(site, t, by_sha[sha], lang)}
     ref_blocks = entry.get("src_blocks")
     if not (isinstance(ref_blocks, list) and len(ref_blocks) == len(ref)):
         ref_blocks = [None] * len(ref)
@@ -3223,7 +3260,7 @@ def reuse_plan(site, entry, source_text, sibling_text, lang):
             continue
         for b in text_blocks(text):
             changed += 1
-            if section_sha(b) in pool and not touched(b):
+            if section_sha(b) in pool and not gl_lacks(site, b, pool[section_sha(b)], lang):
                 blocks[section_sha(b)] = pool[section_sha(b)]
     for i, j in _replaced_pairs(list(ref), en_shas):
         if en_shas[j] in sections:
@@ -3245,7 +3282,8 @@ def reuse_plan(site, entry, source_text, sibling_text, lang):
                                          or len(sfm_d[k]) != len(efm[k])):
             continue
         if (ref_fields.get(k) or (entry.get("src_fm") or {}).get(make_pointer([k]))) \
-                == field_sha(efm[k]) and not touched(_field_text(efm[k])):
+                == field_sha(efm[k]) and not gl_lacks(
+                    site, _field_text(efm[k]), _field_text(sfm_d[k]), lang):
             fields[k] = sfm_d[k]
         elif type(sfm_d[k]) is type(efm[k]):
             prev_fields[k] = sfm_d[k]
@@ -3613,7 +3651,8 @@ def verify_structure(src, out, lang, site):
     injected, _ = glossary_deltas(src, out, site)
     if injected:
         problems.append("glossary term injected by model: " + ", ".join(injected))
-    problems += glossary_problem(site, src, out, lang)
+    problems += glossary_problem(site, glossary_view(site, src),
+                                 glossary_view(site, out), lang)
     # Both gates judge BODY text, so the two can never drift apart: every
     # invariant this document is rejected for is one a chunk was retried for
     # first. The frontmatter has its own field-by-field pipeline (and its own
@@ -4128,8 +4167,8 @@ def catalog_state(site, spec, lang, force=False, follow=False):
     pending, keep, locked_stale, failed = [], {}, [], []
     for ptr, text in strings:
         e = have.get(ptr)
-        # the glossary terms the string was translated under: a glossary change
-        # re-sends exactly the strings that contain a term it touches
+        # a failed string waits for a change of the English or of the glossary
+        # terms it carries; a kept one is re-sent only if it lacks a term
         gl_ok = bool(e) and (e.get("gl") or {}) == site.glossary_for(text, lang, False)
         if e and e.get("failed") and not isinstance(e.get("text"), str):
             # this exact English failed verification before: it stays English until the
@@ -4149,7 +4188,9 @@ def catalog_state(site, spec, lang, force=False, follow=False):
                     pending.append((ptr, text))
                 else:
                     locked_stale.append(ptr)
-        elif e and e.get("src") == string_sha(text) and gl_ok and not force:
+        elif (e and e.get("src") == string_sha(text) and not force
+              and not (site.glossary and gl_lacks(site, text, str(e.get("text") or ""),
+                                                  lang, False))):
             keep[ptr] = e
         else:
             pending.append((ptr, text))
@@ -4223,15 +4264,6 @@ def gl_field(site, text, lang, code=True):
     or {} when no glossary term applies (records stay as they were)."""
     gl = site.glossary_for(text, lang, code)
     return {"gl": gl} if gl else {}
-
-
-def glossary_changed_terms(site, entry, source_text, lang):
-    """The terms whose fixed form differs between what the sibling was made
-    under (`gl` in its manifest entry) and the glossary now, for the terms the
-    English page carries (or carried): added, removed or re-worded."""
-    then = (entry or {}).get("gl") or {}
-    now = site.glossary_for(source_text, lang)
-    return {t for t in set(then) | set(now) if then.get(t) != now.get(t)}
 
 
 def string_problems(src, out, lang):
@@ -4402,8 +4434,7 @@ def run_catalogs(site, rig, langs, files=None, force=False, workers=1,
             return
         with lock:
             prev = book["entries"].get(ptr) or book["have"].get(ptr) or {}
-            new = {"src": string_sha(text), "text": out,
-                   **gl_field(site, text, lang, False)}
+            new = {"src": string_sha(text), "text": out}
             if prev.get("lock") and isinstance(prev.get("text"), str):
                 new["hand_prev"] = {"src": prev.get("src"), "text": prev["text"]}
             elif prev.get("hand_prev"):
@@ -4477,11 +4508,16 @@ def _save_failures(site, d):
                  mode=0o600)
 
 
-def record_failure(site, rel_src, lang, why):
+def record_failure(site, rel_src, lang, why, glossary=None):
+    """`glossary`: a fingerprint of (English, glossary) when the failure is a
+    glossary one; the pair then waits for a change of either (build_jobs)."""
     with _FAIL_LOCK:
         d = load_failures(site)
         k = manifest_key(rel_src, lang)
         e = d.get(k) or {"n": 0, "first": now_iso()}
+        e.pop("glossary", None)
+        if glossary:
+            e["glossary"] = glossary
         e.update(n=int(e.get("n", 0)) + 1, last=now_iso(), why=str(why)[:200])
         d[k] = e
         _save_failures(site, d)
@@ -4636,6 +4672,17 @@ def build_jobs(site, manifest, langs, files, force, follow=False, held=None):
         if hold and state in ("STALE", "EDITED+STALE"):
             if held is not None:
                 held.append((rel_src, lang, hold))
+            continue
+        if state in ("MISSING", "STALE") and not (force and files) and (
+                (fails.get(manifest_key(rel_src, lang)) or {}).get("glossary")
+                == glossary_fingerprint(site, src_sha, lang)):
+            # the last try failed the glossary check and neither the English
+            # nor the glossary has changed since: the same try would fail
+            # the same way, at full cost
+            if held is not None:
+                held.append((rel_src, lang, "failed the glossary check; waits for a "
+                             "change of the English or the glossary (--force --files "
+                             "retries it)"))
             continue
         if state in ("MISSING", "STALE"):
             jobs.append((rel_src, lang, state, src_sha))
@@ -5072,7 +5119,6 @@ def _cmd_run(args, sites, box):
                 "translated_at": now_iso(), "duration_s": round(dur, 1)}
             entry.update(mark_attention(section_baseline(site, source_text, out_text),
                                         site, source_text, losses))
-            entry.update(gl_field(site, source_text, lang))
             if fm_behind and isinstance(entry.get("src_fm"), dict):
                 # own frontmatter text whose English moved on: the record keeps
                 # the OLD English hash, so the pointer stays flagged until a
@@ -5156,7 +5202,8 @@ def _cmd_run(args, sites, box):
         except Exception as e:
             with lock:
                 results["fail"] += 1
-            record_failure(site, rel_src, lang, e)
+            record_failure(site, rel_src, lang, e, glossary_fingerprint(
+                site, src_sha, lang) if glossary_failure(e) else None)
             print(f"FAIL [{state:>18}] {lang} {rel_src}: {e}", file=sys.stderr)
 
     # Pairs whose English changed only where the sibling can be kept (a date,
@@ -5497,8 +5544,7 @@ def cmd_accept(args, sites):
     for rel_src in discover_sources(site):
         if files and rel_src not in files:
             continue
-        src_text = read_text(os.path.join(site.root, rel_src))
-        src_sha = sha256_text(src_text)
+        src_sha = sha256_text(read_text(os.path.join(site.root, rel_src)))
         for lang in langs:
             out_rel = sibling_path(rel_src, lang)
             out_abs = os.path.join(site.root, out_rel)
@@ -5512,8 +5558,7 @@ def cmd_accept(args, sites):
                     "out_sha": sha256_text(read_text(out_abs)),
                     "cfg": site.cfg_hash(), "model": "(accepted-existing)",
                     "out": out_rel, "translated_at": now_iso(),
-                    "duration_s": 0, "accepted": True,
-                    **gl_field(site, src_text, lang)})
+                    "duration_s": 0, "accepted": True})
                 n += 1
     manifest.save()
     print(f"accepted {n} existing sibling(s) as current")
@@ -5615,8 +5660,7 @@ def cmd_baseline(args, sites):
                         manifest.set(rel, lang, {
                             **e, **base, "src_sha": sha256_text(cur),
                             "out_sha": sha256_text(sib), "hand": True,
-                            "adopted_at": now_iso(), "adopted_from": e.get("src_sha"),
-                            **gl_field(site, cur, lang)})
+                            "adopted_at": now_iso(), "adopted_from": e.get("src_sha")})
                         adopted.append((lang, rel, hours))
                         continue
             if e is not None:
@@ -5665,7 +5709,7 @@ def cmd_baseline(args, sites):
                     "src_sha": sha256_text(old_text), "out_sha": sha256_text(sib),
                     "cfg": site.cfg_hash(), "model": "(hand-made)", "out": out_rel,
                     "translated_at": now_iso(), "duration_s": 0, "hand": True,
-                    **base, **gl_field(site, old_text, lang)})
+                    **base})
                 n_hand += 1
     for lang, rel, why in skipped[:80]:
         print(f"  skipped {lang} {rel}: {why}")

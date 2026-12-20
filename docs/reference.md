@@ -563,7 +563,7 @@ calls at all.
 the site (a relative path is read from `root`):
 
 ```toml
-keep = ["MakoBench", "NSFW+", "VRAM", "Q8_0", "llama.cpp"]   # never translated
+keep = ["AcmeBench", "Acme+", "VRAM", "Q8_0", "llama.cpp"]   # never translated
 
 [translate."cut-off answer"]                                  # one fixed form per language
 de = "abgebrochene Antwort"
@@ -576,14 +576,22 @@ ja = "途中で切れた回答"
   Pages (body and frontmatter fields) and catalog strings are covered. A
   `translate` term with no form for a language is left to the model.
 - **Verify.** A term the output carries less often than the English does fails
-  verification for that page or string, like any other failed check: the English
-  stays. Matching is exact (case sensitive) and by whole word, so list a plural
-  or a capitalised variant as its own term. Terms inside code, HTML comments,
-  tags and addresses are not prose and are neither protected nor checked.
-- **Changes.** Each page and catalog string records the terms (and forms) it was
-  translated under. Adding, removing or re-wording a term makes exactly the pages
-  and strings that contain it stale; on a page only the sections and fields with
-  the term are translated again. The glossary is not part of `cfg_hash`.
+  verification for that page or string, like any other failed check: a string
+  keeps its English, a page keeps its old copy. Only translated text is checked
+  (body and `translate_fields`). Matching is exact (case sensitive) and by whole
+  word on the English side, so list a plural or a capitalised variant as its own
+  term; an ending after a fixed form in the output ("Antwort" + "en") is not a
+  loss. Terms inside code, HTML comments, tags and addresses are not prose and
+  are neither protected nor checked. A glossary in which two terms have the same
+  fixed form for a language is refused. A page or string that failed this check
+  is not tried again until its English or the glossary changes (`--force --files`
+  retries a page).
+- **Changes.** Nothing is recorded per page: a page, section, field or string is
+  stale for the glossary only when its existing copy lacks a term of its English
+  (or the fixed form). A copy that already carries every term is left alone, hand
+  edits included, and a locked catalog string is never replaced. Adding or
+  re-wording a term therefore re-translates only what really lacks it. The
+  glossary is not part of `cfg_hash`.
 - `no_translate` still works; use the glossary where the output must be enforced.
 
 ## HTML comments
