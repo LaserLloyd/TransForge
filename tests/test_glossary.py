@@ -125,13 +125,11 @@ class TestGlossaryFile(Base):
     def test_no_glossary_key_means_no_glossary(self):
         self.assertIsNone(self.site(glossary="").glossary)
 
-    def test_bad_files_are_refused(self):
+    def test_bad_files_leave_the_site_without_a_glossary(self):
         for text in ('keep = "x"', 'keep = []\n[translate."a"]\nde = 3',
                      'keep = ["a"]\n[translate."a"]\nde = "b"', "keep = ["):
             write(os.path.join(self.root, "glossary.toml"), text)
-            with self.assertRaises(SystemExit, msg=text), \
-                    contextlib.redirect_stderr(io.StringIO()):
-                self.site()
+            self.assertIsNone(self.site().glossary, text)
 
     def test_whole_words_only_and_not_in_code_tags_or_addresses(self):
         g = self.site().glossary
@@ -458,8 +456,7 @@ class TestFailuresThatWouldRepeat(Base):
     def test_one_form_for_two_terms_is_refused(self):
         write(os.path.join(self.root, "glossary.toml"),
               'keep = ["VRAM"]\n[translate."video memory"]\nja = "VRAM"\n')
-        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
-            self.site()
+        self.assertIsNone(self.site().glossary)
 
     def test_a_term_in_a_field_that_is_not_translated_is_not_checked(self):
         site = self.site()
@@ -505,6 +502,102 @@ class TestFailuresThatWouldRepeat(Base):
         write(os.path.join(self.root, "glossary.toml"), GLOSSARY.replace('"VRAM", ', ""))
         run(self.site())
         self.assertGreater(sum(len(r.sent) for r in rigs), n)       # glossary changed: tried again
+
+
+class TestBadGlossaryFileNeverStopsARun(Base):
+    BAD = {"missing": None, "malformed": "keep = [", "wrong type": 'keep = "x"',
+           "bad form": 'keep = []\n[translate."a"]\nde = 3',
+           "duplicate form": 'keep = ["V"]\n[translate."w"]\nja = "V"',
+           "unreadable": "dir"}
+
+    def make(self, kind):
+        path = os.path.join(self.root, "glossary.toml")
+        if os.path.isdir(path):
+            os.rmdir(path)
+        elif os.path.exists(path):
+            os.remove(path)
+        if kind == "unreadable":
+            os.mkdir(path)
+        elif self.BAD[kind] is not None:
+            write(path, self.BAD[kind])
+        return self.site()
+
+    def test_the_site_loads_without_a_glossary_and_says_why(self):
+        for kind in self.BAD:
+            site = self.make(kind)
+            self.assertIsNone(site.glossary, kind)
+            self.assertIn("glossary.toml", site.glossary_error, kind)
+
+    def test_a_good_file_has_no_error(self):
+        self.assertEqual(self.site().glossary_error, "")
+
+    def test_status_and_run_report_it_and_run_goes_on(self):
+        site = self.make("malformed")
+        rel = "content/projects/a.md"
+        write(os.path.join(self.root, rel), f"---\ntitle: \"A\"\n---\n\n<p>AcmeBench.</p>\n{FILL}\n")
+        orig = tf.Rig
+        tf.Rig = lambda s: FakeRig(s)
+        self.addCleanup(lambda: setattr(tf, "Rig", orig))
+        base = dict(site="t", langs=["ja"], files=None, force=False, dry_run=False,
+                    workers=1, no_warmup=True, limit=None, verbose=False, all=False,
+                    follow_english=False)
+        for fn in (tf.cmd_run, tf.cmd_status):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                rc = fn(argparse.Namespace(**base), {"t": site})
+            self.assertEqual(rc, 0, buf.getvalue())
+            self.assertEqual(buf.getvalue().count("glossary ignored"), 1, buf.getvalue())
+        self.assertTrue(os.path.isfile(os.path.join(
+            self.root, tf.sibling_path(rel, "ja"))))
+
+
+class TestLooseProtection(Base):
+    def test_a_duplicated_token_fails_the_string(self):
+        site = self.site()
+
+        class Twice(FakeRig):
+            def chat(self, messages, max_tokens, temperature):
+                r = super().chat(messages, max_tokens, temperature)
+                m = r["choices"][0]["message"]
+                m["content"] = re.sub(r"(\{G0:[^}]*\})", r"\1 \1", m["content"])
+                return r
+
+        with self.assertRaises(tf.StringVerifyFailed) as cm:
+            tf.translate_string(site, Twice(site), "AcmeBench scores", "ja")
+        self.assertIn("glossary", str(cm.exception))
+
+    def test_a_duplicated_placeholder_fails_the_body_chunk(self):
+        site = self.site()
+
+        class Twice(FakeRig):
+            def chat(self, messages, max_tokens, temperature):
+                r = super().chat(messages, max_tokens, temperature)
+                m = r["choices"][0]["message"]
+                m["content"] = re.sub(r"(<tfspan[^>]*>.*?</tfspan>)", r"\1 \1", m["content"])
+                return r
+
+        with self.assertRaises(RuntimeError):
+            tf.Translator(site, Twice(site)).translate_chunk("<p>AcmeBench scores here</p>", "ja")
+
+    def test_a_term_glued_to_other_characters_is_not_the_term(self):
+        site = self.site()
+        self.assertEqual(tf.glossary_lost(site, "the Acme+ tab", "Acme+x タブ", "ja"),
+                         [("Acme+", 1, 0)])
+        self.assertEqual(tf.glossary_lost(site, "the Acme+ tab", "Acme+ タブ", "ja"), [])
+        self.assertEqual(tf.glossary_lost(site, "the Acme+ tab", "Acme+、タブ", "ja"), [])
+
+    def test_a_string_with_a_glued_term_keeps_the_english(self):
+        site = self.site()
+
+        class Glue(FakeRig):
+            def chat(self, messages, max_tokens, temperature):
+                r = super().chat(messages, max_tokens, temperature)
+                m = r["choices"][0]["message"]
+                m["content"] = re.sub(r"(\{G0:[^}]*\})", r"\1x", m["content"])
+                return r
+
+        with self.assertRaises(tf.StringVerifyFailed):
+            tf.translate_string(site, Glue(site), "the Acme+ tab", "ja")
 
 
 if __name__ == "__main__":

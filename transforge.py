@@ -413,9 +413,17 @@ def _edge_pattern(text, trailing=True):
     pat = re.escape(text)
     if re.match(rf"[{_WORD_CH}]", text[0]):
         pat = rf"(?<![{_WORD_CH}])" + pat
-    if trailing and re.match(rf"[{_WORD_CH}]", text[-1]):
+    if not re.match(rf"[{_WORD_CH}]", text[-1]):
+        # a name ending in a symbol ("Acme+") is not the name when a letter
+        # is glued to it ("Acme+x"), whatever an inflected language adds
+        pat += rf"(?![{_WORD_CH}])"
+    elif trailing:
         pat += rf"(?![{_WORD_CH}])"
     return pat
+
+
+class GlossaryError(ValueError):
+    pass
 
 
 class Glossary:
@@ -431,30 +439,30 @@ class Glossary:
             with open(path, "rb") as f:
                 doc = tomllib.load(f)
         except OSError as e:
-            die(f"glossary {path} unreadable: {e.__class__.__name__}")
+            raise GlossaryError(f"glossary {path} unreadable: {e.__class__.__name__}")
         except tomllib.TOMLDecodeError as e:
-            die(f"glossary {path} is not valid TOML: {e}")
+            raise GlossaryError(f"glossary {path} is not valid TOML: {e}")
         keep, tr = doc.get("keep", []), doc.get("translate", {})
         if (not isinstance(keep, list) or not all(isinstance(t, str) and t.strip()
                                                   for t in keep)):
-            die(f"glossary {path}: `keep` must be a list of non-empty strings")
+            raise GlossaryError(f"glossary {path}: `keep` must be a list of non-empty strings")
         if not isinstance(tr, dict) or not all(
                 isinstance(m, dict) and all(isinstance(l, str) and isinstance(v, str)
                                             and v.strip() for l, v in m.items())
                 for m in tr.values()):
-            die(f"glossary {path}: each [translate.\"term\"] table maps a language "
+            raise GlossaryError(f"glossary {path}: each [translate.\"term\"] table maps a language "
                 "code to the fixed translation (a non-empty string)")
         langs = {l for m in tr.values() for l in m}
         for lang in sorted(langs):
             forms = {}
             for term, form in cls(keep, tr).terms(lang).items():
                 if form in forms:
-                    die(f"glossary {path}: `{forms[form]}` and `{term}` have the same "
+                    raise GlossaryError(f"glossary {path}: `{forms[form]}` and `{term}` have the same "
                         f"form for {lang} (\"{form}\"): one form cannot stand for two terms")
                 forms[form] = term
         both = sorted(set(keep) & set(tr))
         if both:
-            die(f"glossary {path}: in both `keep` and `translate`: {', '.join(both)}")
+            raise GlossaryError(f"glossary {path}: in both `keep` and `translate`: {', '.join(both)}")
         return cls(keep, tr, source=path)
 
     def __bool__(self):
@@ -523,6 +531,19 @@ def glossary_lost(site, src, out, lang, code=True):
 
 
 GLOSSARY_LOST_PREFIX = "glossary term lost or altered: "
+
+
+def duplicated_glossary_marks(raw, spans, pattern):
+    """[term] for each glossary mark of `spans` that the model's raw output
+    carries more than once (a duplicated placeholder pastes the term twice)."""
+    seen = {}
+    for m in pattern.finditer(raw):
+        seen[int(m.group(1))] = seen.get(int(m.group(1)), 0) + 1
+    return [str(spans[i]) for i, n in sorted(seen.items())
+            if n > 1 and 0 <= i < len(spans) and isinstance(spans[i], GlossSpan)]
+
+
+GLOSS_MARK_RE = re.compile(r'<tfspan\s+i="(\d+)"')
 
 
 def glossary_view(site, text):
@@ -598,7 +619,17 @@ class SiteConfig:
         gpath = merged.get("glossary") or ""
         self.glossary_path = (os.path.normpath(os.path.join(self.root, os.path.expanduser(gpath)))
                               if gpath else "")
-        self.glossary = Glossary.from_file(self.glossary_path) if gpath else None
+        self.glossary, self.glossary_error = None, ""
+        if gpath:
+            # a bad glossary file never stops a run: the site runs without one
+            # and every run and status says so (see glossary_notice)
+            try:
+                self.glossary = Glossary.from_file(self.glossary_path)
+            except GlossaryError as e:
+                self.glossary_error = str(e)
+            except (OSError, ValueError, TypeError, AttributeError) as e:
+                self.glossary_error = (f"glossary {self.glossary_path} unusable "
+                                       f"({e.__class__.__name__})")
         self.translate_fields = merged.get("translate_fields", [])
         self.list_fields = set(merged.get("list_fields", []))
         self.style = merged.get("style", {})
@@ -642,6 +673,12 @@ class SiteConfig:
 
     def lang_name(self, lang):
         return self.lang_names.get(lang) or LANG_NAMES.get(lang, lang)
+
+    def glossary_notice(self):
+        """Print the one line that says this site runs without its glossary."""
+        if self.glossary_error:
+            print(f"WARN site {self.name}: glossary ignored, running without one -- "
+                  f"{self.glossary_error}", file=sys.stderr)
 
     def glossary_for(self, text, lang, code=True):
         """{term: fixed form} of the glossary terms `text` carries, for one
@@ -1965,6 +2002,7 @@ class Translator:
                      "Your previous output was cut off mid-way. Re-translate the "
                      "WHOLE chunk, complete."}]
                 continue
+            doubled = duplicated_glossary_marks(text, spans, GLOSS_MARK_RE)
             text = restore_code_spans(text, done)
             # link/image targets are copied back from the English chunk here,
             # on the model's own output only: text kept from the sibling never
@@ -1973,6 +2011,7 @@ class Translator:
             deltas = structure_deltas(chunk, text)
             deltas += [(f"glossary term {t}", a, b)
                        for t, a, b in glossary_lost(s, chunk, text, lang)]
+            deltas += [(f"glossary term {t} (placeholder repeated)", 1, 2) for t in doubled]
             if not deltas and not echoed and attempt < 2 and mostly_english(chunk, text):
                 # The chunk came back in English: ask once more (sampled
                 # lower). A second English answer is accepted -- some blocks
@@ -4334,14 +4373,18 @@ def translate_string(site, rig, text, lang):
     masked, gspans = mask_glossary_text(masked, site.glossary, lang)
     tr = Translator(site, rig)
 
+    doubled = []
+
     def once(translator):
         raw = translator.translate_text(masked, lang)
+        doubled[:] = duplicated_glossary_marks(raw, gspans, GLOSS_TOKEN_RE)
         return restore_string_targets(text, unmask_placeholders(
             restore_glossary_text(raw, gspans), names))
 
     def check(out):
         return (string_problems(text, out, lang)
-                + glossary_problem(site, text, out, lang, code=False))
+                + glossary_problem(site, text, out, lang, code=False)
+                + ([f"glossary term repeated: {', '.join(doubled)}"] if doubled else []))
 
     out = once(tr)
     problems = check(out)
@@ -4905,6 +4948,7 @@ def cmd_run(args, sites):
 
 def _cmd_run(args, sites, box):
     site = pick_site(sites, args.site)
+    site.glossary_notice()
     manifest = Manifest(site.name)
     langs = args.langs or site.languages
     for l in langs:
@@ -5443,6 +5487,7 @@ def cmd_status(args, sites):
     targets = sites.values() if args.all or not args.site else [pick_site(sites, args.site)]
     exit_code = 0
     for site in targets:
+        site.glossary_notice()
         manifest = Manifest(site.name)
         rows = scan_site(site, manifest)
         prune_manifest(manifest, rows)
