@@ -390,6 +390,143 @@ def parse_devices(site_name, raw):
     return options
 
 
+# ---------------------------------------------------------------- glossary
+# Terms that are never translated (`keep`) or always translated one fixed way
+# per language (`translate`), kept in a TOML file the SITE owns:
+#
+#     keep = ["MakoBench", "NSFW+", "VRAM", "Q8_0", "llama.cpp"]
+#     [translate."cut-off answer"]
+#     de = "abgebrochene Antwort"
+#
+# Applied before the model call (every occurrence becomes a placeholder and the
+# fixed form is pasted back) and checked after it (a term the output lost or
+# altered fails verification for that string). Matching is exact (case
+# sensitive) on whole words; code, comments, tags and addresses are not text.
+_WORD_CH = "A-Za-z0-9_"
+
+
+def _edge_pattern(text):
+    """`text` as a regex, whole-word only where its edge is a word character."""
+    pat = re.escape(text)
+    if re.match(rf"[{_WORD_CH}]", text[0]):
+        pat = rf"(?<![{_WORD_CH}])" + pat
+    if re.match(rf"[{_WORD_CH}]", text[-1]):
+        pat += rf"(?![{_WORD_CH}])"
+    return pat
+
+
+class Glossary:
+    def __init__(self, keep=(), translate=None, source=""):
+        self.source = source
+        self.keep = list(keep)
+        self.translate = {t: dict(m) for t, m in (translate or {}).items()}
+        self._rx = {}
+
+    @classmethod
+    def from_file(cls, path):
+        try:
+            with open(path, "rb") as f:
+                doc = tomllib.load(f)
+        except OSError as e:
+            die(f"glossary {path} unreadable: {e.__class__.__name__}")
+        except tomllib.TOMLDecodeError as e:
+            die(f"glossary {path} is not valid TOML: {e}")
+        keep, tr = doc.get("keep", []), doc.get("translate", {})
+        if (not isinstance(keep, list) or not all(isinstance(t, str) and t.strip()
+                                                  for t in keep)):
+            die(f"glossary {path}: `keep` must be a list of non-empty strings")
+        if not isinstance(tr, dict) or not all(
+                isinstance(m, dict) and all(isinstance(l, str) and isinstance(v, str)
+                                            and v.strip() for l, v in m.items())
+                for m in tr.values()):
+            die(f"glossary {path}: each [translate.\"term\"] table maps a language "
+                "code to the fixed translation (a non-empty string)")
+        both = sorted(set(keep) & set(tr))
+        if both:
+            die(f"glossary {path}: in both `keep` and `translate`: {', '.join(both)}")
+        return cls(keep, tr, source=path)
+
+    def __bool__(self):
+        return bool(self.keep or self.translate)
+
+    def terms(self, lang):
+        """{term: the form the translation must carry} for one language."""
+        out = {t: t for t in self.keep}
+        for term, per in self.translate.items():
+            if lang in per:
+                out[term] = per[lang]
+        return out
+
+    def _alternatives(self, items):
+        return "|".join(_edge_pattern(x) for x in
+                        sorted(set(items), key=lambda x: (-len(x), x)))
+
+    def regex(self, lang, code=True, side="src"):
+        """Compiled scanner. Group `g` = a glossary hit (a term on the English
+        side, its fixed form on the output side); group `skip` = text that is
+        not prose (tags, link and bare addresses): left alone. Comments and,
+        with `code`, code spans come first and swallow what they contain."""
+        key = (lang, code, side)
+        if key not in self._rx:
+            t = self.terms(lang)
+            hits = list(t) if side == "src" else list(set(t.values()))
+            lead = CODE_SPAN_RE.pattern if code else COMMENT_PATTERN
+            if not hits:
+                rx = re.compile(lead, re.S)
+            else:
+                rx = re.compile(
+                    lead + r"|(?P<skip><[A-Za-z/][^<>]*>|\]\([^()\s]*\)"
+                    r"|https?://[^\s<>\"')]+)"
+                    r"|(?P<g>" + self._alternatives(hits) + ")", re.S)
+            self._rx[key] = rx
+        return self._rx[key]
+
+    def count(self, text, lang, side="src", code=True):
+        """{term: occurrences} -- the terms of the English text, or on the
+        output side the fixed forms read back as their terms."""
+        t = self.terms(lang)
+        back = {}
+        if side != "src":
+            for term, form in t.items():
+                back.setdefault(form, term)
+        found = {}
+        for m in self.regex(lang, code, side).finditer(text):
+            if "g" in m.re.groupindex and m.group("g") is not None:
+                term = m.group("g") if side == "src" else back.get(m.group("g"))
+                if term is not None:
+                    found[term] = found.get(term, 0) + 1
+        return found
+
+
+COMMENT_PATTERN = r"<!--.*?-->"
+
+
+def glossary_lost(site, src, out, lang, code=True):
+    """[(term, in the English, in the translation)] for every glossary term the
+    translation carries less often than the English does."""
+    g = getattr(site, "glossary", None)
+    if not g or not g.terms(lang):
+        return []
+    a, b = g.count(src, lang, "src", code), g.count(out, lang, "out", code)
+    return [(t, n, b.get(t, 0)) for t, n in sorted(a.items()) if b.get(t, 0) < n]
+
+
+GLOSSARY_LOST_PREFIX = "glossary term lost or altered: "
+
+
+def glossary_problem(site, src, out, lang, code=True):
+    lost = glossary_lost(site, src, out, lang, code)
+    return ([GLOSSARY_LOST_PREFIX + ", ".join(f"{t} ({a} -> {b})" for t, a, b in lost)]
+            if lost else [])
+
+
+class GlossSpan(str):
+    """A masked glossary hit: the str value is the English text (what a
+    sub-division re-masks), `.form` the fixed form that goes into the output."""
+    form = ""
+
+
+
 class SiteConfig:
     def __init__(self, name, defaults, site):
         self.name = name
@@ -415,6 +552,10 @@ class SiteConfig:
             merged.get("built_root") or self.root))
         self.site_description = merged.get("site_description", "")
         self.no_translate = merged.get("no_translate", [])
+        gpath = merged.get("glossary") or ""
+        self.glossary_path = (os.path.normpath(os.path.join(self.root, os.path.expanduser(gpath)))
+                              if gpath else "")
+        self.glossary = Glossary.from_file(self.glossary_path) if gpath else None
         self.translate_fields = merged.get("translate_fields", [])
         self.list_fields = set(merged.get("list_fields", []))
         self.style = merged.get("style", {})
@@ -458,6 +599,16 @@ class SiteConfig:
 
     def lang_name(self, lang):
         return self.lang_names.get(lang) or LANG_NAMES.get(lang, lang)
+
+    def glossary_for(self, text, lang, code=True):
+        """{term: fixed form} of the glossary terms `text` carries, for one
+        language. What a translation was made under: recorded per page and per
+        catalog string, so a glossary change finds exactly what contains it."""
+        g = self.glossary
+        if not g or not g.terms(lang):
+            return {}
+        t = g.terms(lang)
+        return {term: t[term] for term in g.count(text, lang, "src", code)}
 
     def cfg_hash(self):
         """Hash of everything that changes translation OUTPUT (model + prompt
@@ -644,7 +795,8 @@ def classify(site, manifest, rel_src, lang):
     src_abs = os.path.join(site.root, rel_src)
     out_rel = sibling_path(rel_src, lang)
     out_abs = os.path.join(site.root, out_rel)
-    src_sha = sha256_text(read_text(src_abs))
+    src_text = read_text(src_abs)
+    src_sha = sha256_text(src_text)
     entry = manifest.get(rel_src, lang)
     if not os.path.isfile(out_abs):
         return "MISSING", src_sha
@@ -657,6 +809,10 @@ def classify(site, manifest, rel_src, lang):
     # `attention`: this page was written with a number of its English still
     # missing (see _cmd_run). It is not current, whatever the hashes say.
     stale = src_sha != entry.get("src_sha") or bool(entry.get("attention"))
+    # a glossary change that touches a term this page carries: stale like an
+    # English edit (and only for the pages that contain the term)
+    if not stale and glossary_changed_terms(site, entry, src_text, lang):
+        stale = True
     # Both at once is its own state: returning EDITED here first would mean
     # the STALE branch below is never reached, and `status` (and `report`)
     # would call pairs current that are hand-edited AND out of date.
@@ -1418,6 +1574,14 @@ class Translator:
         return out
 
     def _fm_field_once(self, value, lang, numbers=None):
+        """One frontmatter field, glossary terms and comments protected: they
+        are swapped for tokens before the model sees the text and put back
+        after (see mask_glossary_text)."""
+        masked, spans = mask_glossary_text(value, self.site.glossary, lang)
+        out = self._fm_field_call(masked, lang, numbers)
+        return restore_glossary_text(out, spans) if spans else out
+
+    def _fm_field_call(self, value, lang, numbers=None):
         """One frontmatter field as plain text -- no JSON anywhere.
 
         The hunyuan-mt path has always translated frontmatter this way; the
@@ -1518,6 +1682,7 @@ class Translator:
             # field-by-field plain text: item counts hold by construction
             return self._fm_fieldwise(orig, keys, lang, prev, own)
         sys_prompt = self.fm_prompt(keys, lang, fm_text)
+        fm_text, gspans = mask_glossary_text(fm_text, s.glossary, lang)
         messages = [{"role": "system", "content": sys_prompt},
                     {"role": "user", "content": fm_text}]
         data = self.rig.chat(messages, s.max_tokens_fm, s.temperature)
@@ -1565,6 +1730,8 @@ class Translator:
                 print(f"WARN frontmatter JSON unusable ({e2}); recovering "
                       f"field-by-field", file=sys.stderr)
                 return self._fm_fieldwise(orig, keys, lang, prev, own)
+        if gspans:
+            translated = _restore_in(translated, gspans)
         missing = [k for k in keys if k not in translated]
         if missing:
             raise RuntimeError(f"frontmatter JSON missing keys: {missing}")
@@ -1655,13 +1822,14 @@ class Translator:
         """Split at <h2 line starts; oversized chunks split again at <h3, then
         at blank lines, so no single call can truncate."""
         def split_at(text, tag):
-            lines, chunks, cur = text.split("\n"), [], []
+            lines, chunks, cur, inside = text.split("\n"), [], [], False
             for line in lines:
-                if line.lstrip().startswith(tag) and cur:
+                if line.lstrip().startswith(tag) and cur and not inside:
                     chunks.append("\n".join(cur))
                     cur = [line]
                 else:
                     cur.append(line)
+                inside = _open_comment(line, inside)
             if cur:
                 chunks.append("\n".join(cur))
             return chunks
@@ -1705,11 +1873,12 @@ class Translator:
         """
         s = self.site
         budget = s.max_tokens_body
-        masked, spans = mask_code_spans(chunk)
-        # what goes back in place of each placeholder: the original span, or
-        # for an inline SVG the same drawing with its labels translated
-        done = [self.translate_svg(sp, lang) if sp.startswith("<svg") else sp
-                for sp in spans]
+        masked, spans = mask_code_spans(chunk, s.glossary, lang)
+        # what goes back in place of each placeholder: the original span, a
+        # glossary term's fixed form, or for an inline SVG the same drawing
+        # with its labels translated
+        done = [self.translate_svg(sp, lang) if sp.startswith("<svg") else form
+                for sp, form in zip(spans, final_spans(spans))]
         need = [shown for shown, _ in number_requirements(chunk)]
 
         def request(named):
@@ -1756,6 +1925,8 @@ class Translator:
             # passes through this (see restore_link_targets)
             text = restore_link_targets(chunk, text)
             deltas = structure_deltas(chunk, text)
+            deltas += [(f"glossary term {t}", a, b)
+                       for t, a, b in glossary_lost(s, chunk, text, lang)]
             if not deltas and not echoed and attempt < 2 and mostly_english(chunk, text):
                 # The chunk came back in English: ask once more (sampled
                 # lower). A second English answer is accepted -- some blocks
@@ -2064,8 +2235,12 @@ def count(text, pat):
 #   * an inline <svg>: a diagram with many <text> labels sent as one piece can
 #     come back with some missing. Its labels are translated one by one instead
 #     (Translator.translate_svg) and the drawing is put back whole.
+#   * HTML comments (<!-- ... -->): never sent to the model and put back
+#     byte for byte. A comment is a note to the page's editor, not text for a
+#     visitor, and a translated one is a change nobody asked for.
 CODE_SPAN_RE = re.compile(
-    r"<(?:style|script)\b[^>]*>.*?</(?:style|script)>"   # opaque block
+    r"<!--.*?-->"                            # opaque block: HTML comment
+    r"|<(?:style|script)\b[^>]*>.*?</(?:style|script)>"   # opaque block
     r"|<svg[\s>].*?</svg>"                   # opaque block (labels: translate_svg)
     r"|(?m:^```[^\n]*\n.*?^```[ \t]*$)"       # opaque block: fenced code
     r"|<pre><code[^>]*>.*?</code></pre>"     # opaque block
@@ -2134,7 +2309,7 @@ def _merge_textless(pieces):
     return out
 
 
-def mask_code_spans(text):
+def mask_code_spans(text, glossary=None, lang=None):
     """(masked_text, spans) — every code span replaced by a <tfspan i="N">
     placeholder, keyed by index.
 
@@ -2151,10 +2326,25 @@ def mask_code_spans(text):
     visible copy is discarded. <pre> blocks stay opaque: they were never the
     ones being dropped, and inlining them would put blank lines back inside a
     placeholder, which the subdivision fallback relies on not happening.
+
+    With a glossary, each term of it found in prose is masked the same way, in
+    the same single pass (so a term inside code, a comment, a tag or an address
+    is left to that span): its text stays visible in the placeholder and the
+    fixed form for `lang` is what gets pasted back (GlossSpan.form).
     """
     spans = []
+    rx = (glossary.regex(lang, True, "src")
+          if glossary and glossary.terms(lang) else CODE_SPAN_RE)
+    named = rx.groupindex
 
     def _span(m):
+        if "skip" in named and m.group("skip") is not None:
+            return m.group(0)
+        if "g" in named and m.group("g") is not None:
+            sp = GlossSpan(m.group(0))
+            sp.form = glossary.terms(lang)[m.group(0)]
+            spans.append(sp)
+            return f'<tfspan i="{len(spans) - 1}">i{len(spans) - 1}:{m.group(0)}</tfspan>'
         spans.append(m.group(0))
         i = len(spans) - 1
         if m.group(1) is None and m.group(2) is None:
@@ -2162,7 +2352,67 @@ def mask_code_spans(text):
         body = m.group(1) if m.group(1) is not None else m.group(2)
         return f'<tfspan i="{i}">i{i}:{body}</tfspan>'
 
-    return CODE_SPAN_RE.sub(_span, text), spans
+    return rx.sub(_span, text), spans
+
+
+def final_spans(spans):
+    """What each masked span becomes in the output: a glossary hit its fixed
+    form, anything else itself."""
+    return [sp.form if isinstance(sp, GlossSpan) else sp for sp in spans]
+
+
+# The same protection for PLAIN text (frontmatter fields, catalog strings):
+# no HTML to keep intact, so the stand-in is a brace token the model leaves
+# alone, `{G0:MakoBench}` (the term stays visible); a comment is `{G1}`.
+GLOSS_TOKEN_RE = re.compile(r"\{G(\d+)(?::[^{}]*)?\}")
+
+
+def _restore_in(value, spans):
+    """restore_glossary_text over every string of a decoded JSON value."""
+    if isinstance(value, str):
+        return restore_glossary_text(value, spans)
+    if isinstance(value, list):
+        return [_restore_in(v, spans) for v in value]
+    if isinstance(value, dict):
+        return {k: _restore_in(v, spans) for k, v in value.items()}
+    return value
+
+
+def mask_glossary_text(text, glossary, lang):
+    """(masked, spans) for a plain-text string: glossary hits and HTML
+    comments are swapped for tokens (see GLOSS_TOKEN_RE)."""
+    spans = []
+    if not text:
+        return text, spans
+    rx = (glossary.regex(lang, False, "src")
+          if glossary and glossary.terms(lang) else re.compile(COMMENT_PATTERN, re.S))
+    named = rx.groupindex
+
+    def _tok(m):
+        if "skip" in named and m.group("skip") is not None:
+            return m.group(0)
+        if "g" in named and m.group("g") is not None:
+            sp = GlossSpan(m.group(0))
+            sp.form = glossary.terms(lang)[m.group(0)]
+            spans.append(sp)
+            return "{G%d:%s}" % (len(spans) - 1, m.group(0))
+        spans.append(m.group(0))
+        return "{G%d}" % (len(spans) - 1)
+
+    return rx.sub(_tok, text), spans
+
+
+def restore_glossary_text(text, spans):
+    """Put the originals back: comments verbatim, glossary hits as their fixed
+    form. A token the model invented or mangled stays visible, so the output
+    check sees the term missing and fails the string."""
+    forms = final_spans(spans)
+
+    def _repl(m):
+        i = int(m.group(1))
+        return forms[i] if 0 <= i < len(forms) else m.group(0)
+
+    return GLOSS_TOKEN_RE.sub(_repl, text)
 
 
 def restore_code_spans(text, spans):
@@ -2675,16 +2925,35 @@ def number_problems(src_text, out_text, lang, site):
 # every translated frontmatter field (`src_fields`). When the English changes,
 # a section whose English hash is unchanged keeps the sibling's text -- hand
 # corrections included -- and only the changed sections go to the model.
+def _open_comment(text, inside):
+    """True when `text` ends inside an HTML comment (given that it starts
+    inside one when `inside`): a heading or a blank line in there is part of
+    the comment, not a place to cut the page."""
+    pos = 0
+    while True:
+        if inside:
+            j = text.find("-->", pos)
+            if j < 0:
+                return True
+            inside, pos = False, j + 3
+        else:
+            j = text.find("<!--", pos)
+            if j < 0:
+                return False
+            inside, pos = True, j + 4
+
+
 def h2_sections(body):
     """Body text cut before every line that starts with <h2 (stripped, empty
     pieces dropped). Text before the first <h2> is the first section."""
-    out, cur = [], []
+    out, cur, inside = [], [], False
     for line in body.split("\n"):
-        if line.lstrip().startswith("<h2") and cur:
+        if line.lstrip().startswith("<h2") and cur and not inside:
             out.append("\n".join(cur))
             cur = [line]
         else:
             cur.append(line)
+        inside = _open_comment(line, inside)
     if cur:
         out.append("\n".join(cur))
     return [x.strip() for x in out if x.strip()]
@@ -2709,7 +2978,7 @@ def text_blocks(text):
     for part in (p for p in re.split(r"\n\s*\n", text) if p.strip()):
         cur.append(part)
         joined = "\n\n".join(cur)
-        if md_fence_count(joined) % 2 == 0 and all(
+        if md_fence_count(joined) % 2 == 0 and not _open_comment(joined, False) and all(
                 len(re.findall(rf"<{t}[\s>]", joined, re.I))
                 <= len(re.findall(rf"</{t}>", joined, re.I)) for t in _BLOCK_TAGS):
             out.append(joined.strip())
@@ -2890,6 +3159,14 @@ def _replaced_pairs(old_shas, new_shas):
     return pairs
 
 
+def _term_touch(terms):
+    """text -> True when it carries one of `terms` (whole-word, case-sensitive,
+    code not excluded: a part that merely quotes the term is redone too)."""
+    rx = (re.compile("|".join(_edge_pattern(t) for t in sorted(terms, key=len, reverse=True)))
+          if terms else None)
+    return lambda text: bool(rx and rx.search(text))
+
+
 def reuse_plan(site, entry, source_text, sibling_text, lang):
     """-> (reuse, reason). reuse = {"sections": {en_sha: text}, "blocks":
     {en_block_sha: text}, "fields": {key: value}, "prev": {en_sha: text},
@@ -2921,7 +3198,12 @@ def reuse_plan(site, entry, source_text, sibling_text, lang):
     efm_text, ebody = split_frontmatter(source_text)
     en = h2_sections(ebody)
     en_shas = [section_sha(t) for t in en]
-    sections = {sha: by_sha[sha] for sha in en_shas if sha in by_sha}
+    # A glossary change (a term added, removed or re-worded) takes the parts
+    # that contain the term out of what is kept: they are translated again,
+    # everything else keeps its text.
+    touched = _term_touch(glossary_changed_terms(site, entry, source_text, lang))
+    sections = {sha: by_sha[sha] for sha, t in zip(en_shas, en)
+                if sha in by_sha and not touched(t)}
     ref_blocks = entry.get("src_blocks")
     if not (isinstance(ref_blocks, list) and len(ref_blocks) == len(ref)):
         ref_blocks = [None] * len(ref)
@@ -2941,7 +3223,7 @@ def reuse_plan(site, entry, source_text, sibling_text, lang):
             continue
         for b in text_blocks(text):
             changed += 1
-            if section_sha(b) in pool:
+            if section_sha(b) in pool and not touched(b):
                 blocks[section_sha(b)] = pool[section_sha(b)]
     for i, j in _replaced_pairs(list(ref), en_shas):
         if en_shas[j] in sections:
@@ -2963,7 +3245,7 @@ def reuse_plan(site, entry, source_text, sibling_text, lang):
                                          or len(sfm_d[k]) != len(efm[k])):
             continue
         if (ref_fields.get(k) or (entry.get("src_fm") or {}).get(make_pointer([k]))) \
-                == field_sha(efm[k]):
+                == field_sha(efm[k]) and not touched(_field_text(efm[k])):
             fields[k] = sfm_d[k]
         elif type(sfm_d[k]) is type(efm[k]):
             prev_fields[k] = sfm_d[k]
@@ -3331,6 +3613,7 @@ def verify_structure(src, out, lang, site):
     injected, _ = glossary_deltas(src, out, site)
     if injected:
         problems.append("glossary term injected by model: " + ", ".join(injected))
+    problems += glossary_problem(site, src, out, lang)
     # Both gates judge BODY text, so the two can never drift apart: every
     # invariant this document is rejected for is one a chunk was retried for
     # first. The frontmatter has its own field-by-field pipeline (and its own
@@ -3405,6 +3688,8 @@ def verify_new_parts(parts, fields, source_text, lang, site, out_text=None):
             injected.append(f"{term} (0 -> {n})")
     if injected:
         problems.append(GLOSSARY_PROBLEM_PREFIX + ", ".join(injected))
+    problems += glossary_problem(site, src + "\n\n" + "\n\n".join(a for a, _ in fields),
+                                 fresh, lang)
     for name, a, b in structure_deltas(src, out):
         problems.append(f"{name}: {a} -> {b}")
     problems += link_target_problems(src, out, lang, site)
@@ -3843,10 +4128,13 @@ def catalog_state(site, spec, lang, force=False, follow=False):
     pending, keep, locked_stale, failed = [], {}, [], []
     for ptr, text in strings:
         e = have.get(ptr)
+        # the glossary terms the string was translated under: a glossary change
+        # re-sends exactly the strings that contain a term it touches
+        gl_ok = bool(e) and (e.get("gl") or {}) == site.glossary_for(text, lang, False)
         if e and e.get("failed") and not isinstance(e.get("text"), str):
             # this exact English failed verification before: it stays English until the
             # English changes or a --force run retries it (never re-sent on every run)
-            if e.get("src") == string_sha(text) and not force:
+            if e.get("src") == string_sha(text) and gl_ok and not force:
                 keep[ptr] = e
                 failed.append(ptr)
             else:
@@ -3861,7 +4149,7 @@ def catalog_state(site, spec, lang, force=False, follow=False):
                     pending.append((ptr, text))
                 else:
                     locked_stale.append(ptr)
-        elif e and e.get("src") == string_sha(text) and not force:
+        elif e and e.get("src") == string_sha(text) and gl_ok and not force:
             keep[ptr] = e
         else:
             pending.append((ptr, text))
@@ -3930,6 +4218,22 @@ def restore_string_targets(src, out):
     return restore_link_targets(src, out)
 
 
+def gl_field(site, text, lang, code=True):
+    """{"gl": {term: form}} for a record of what `text` was translated under,
+    or {} when no glossary term applies (records stay as they were)."""
+    gl = site.glossary_for(text, lang, code)
+    return {"gl": gl} if gl else {}
+
+
+def glossary_changed_terms(site, entry, source_text, lang):
+    """The terms whose fixed form differs between what the sibling was made
+    under (`gl` in its manifest entry) and the glossary now, for the terms the
+    English page carries (or carried): added, removed or re-worded."""
+    then = (entry or {}).get("gl") or {}
+    now = site.glossary_for(source_text, lang)
+    return {t for t in set(then) | set(now) if then.get(t) != now.get(t)}
+
+
 def string_problems(src, out, lang):
     problems = []
     if not out.strip():
@@ -3995,9 +4299,20 @@ class StringVerifyFailed(RuntimeError):
 def translate_string(site, rig, text, lang):
     """-> translated text (verified). Raises RuntimeError after the retries."""
     masked, names = mask_placeholders(text)
+    masked, gspans = mask_glossary_text(masked, site.glossary, lang)
     tr = Translator(site, rig)
-    out = restore_string_targets(text, unmask_placeholders(tr.translate_text(masked, lang), names))
-    problems = string_problems(text, out, lang)
+
+    def once(translator):
+        raw = translator.translate_text(masked, lang)
+        return restore_string_targets(text, unmask_placeholders(
+            restore_glossary_text(raw, gspans), names))
+
+    def check(out):
+        return (string_problems(text, out, lang)
+                + glossary_problem(site, text, out, lang, code=False))
+
+    out = once(tr)
+    problems = check(out)
     for i in range(max(0, int(site.retry_on_verify_fail or 0))):
         if not problems:
             break
@@ -4005,9 +4320,8 @@ def translate_string(site, rig, text, lang):
         extra["seed"] = 2000 + i
         variant = site_variant(site, temperature=min(site.temperature, 0.2),
                                extra_params=extra)
-        out = restore_string_targets(text, unmask_placeholders(
-            Translator(variant, rig).translate_text(masked, lang), names))
-        problems = string_problems(text, out, lang)
+        out = once(Translator(variant, rig))
+        problems = check(out)
     if problems:
         raise StringVerifyFailed("; ".join(problems))
     return out
@@ -4074,7 +4388,8 @@ def run_catalogs(site, rig, langs, files=None, force=False, workers=1,
                 if prev.get("lock"):          # a hand fix is never replaced by a failure
                     book["entries"][ptr] = {**prev, "follow_failed": string_sha(text)}
                 else:
-                    book["entries"][ptr] = {"src": string_sha(text), "failed": str(e)[:200]}
+                    book["entries"][ptr] = {"src": string_sha(text), "failed": str(e)[:200],
+                                            **gl_field(site, text, lang, False)}
                     if prev.get("hand_prev"):
                         book["entries"][ptr]["hand_prev"] = prev["hand_prev"]
                 write_catalog_out(site, spec, lang, book["order"], book["entries"])
@@ -4087,7 +4402,8 @@ def run_catalogs(site, rig, langs, files=None, force=False, workers=1,
             return
         with lock:
             prev = book["entries"].get(ptr) or book["have"].get(ptr) or {}
-            new = {"src": string_sha(text), "text": out}
+            new = {"src": string_sha(text), "text": out,
+                   **gl_field(site, text, lang, False)}
             if prev.get("lock") and isinstance(prev.get("text"), str):
                 new["hand_prev"] = {"src": prev.get("src"), "text": prev["text"]}
             elif prev.get("hand_prev"):
@@ -4756,6 +5072,7 @@ def _cmd_run(args, sites, box):
                 "translated_at": now_iso(), "duration_s": round(dur, 1)}
             entry.update(mark_attention(section_baseline(site, source_text, out_text),
                                         site, source_text, losses))
+            entry.update(gl_field(site, source_text, lang))
             if fm_behind and isinstance(entry.get("src_fm"), dict):
                 # own frontmatter text whose English moved on: the record keeps
                 # the OLD English hash, so the pointer stays flagged until a
@@ -5180,7 +5497,8 @@ def cmd_accept(args, sites):
     for rel_src in discover_sources(site):
         if files and rel_src not in files:
             continue
-        src_sha = sha256_text(read_text(os.path.join(site.root, rel_src)))
+        src_text = read_text(os.path.join(site.root, rel_src))
+        src_sha = sha256_text(src_text)
         for lang in langs:
             out_rel = sibling_path(rel_src, lang)
             out_abs = os.path.join(site.root, out_rel)
@@ -5194,7 +5512,8 @@ def cmd_accept(args, sites):
                     "out_sha": sha256_text(read_text(out_abs)),
                     "cfg": site.cfg_hash(), "model": "(accepted-existing)",
                     "out": out_rel, "translated_at": now_iso(),
-                    "duration_s": 0, "accepted": True})
+                    "duration_s": 0, "accepted": True,
+                    **gl_field(site, src_text, lang)})
                 n += 1
     manifest.save()
     print(f"accepted {n} existing sibling(s) as current")
@@ -5296,7 +5615,8 @@ def cmd_baseline(args, sites):
                         manifest.set(rel, lang, {
                             **e, **base, "src_sha": sha256_text(cur),
                             "out_sha": sha256_text(sib), "hand": True,
-                            "adopted_at": now_iso(), "adopted_from": e.get("src_sha")})
+                            "adopted_at": now_iso(), "adopted_from": e.get("src_sha"),
+                            **gl_field(site, cur, lang)})
                         adopted.append((lang, rel, hours))
                         continue
             if e is not None:
@@ -5345,7 +5665,7 @@ def cmd_baseline(args, sites):
                     "src_sha": sha256_text(old_text), "out_sha": sha256_text(sib),
                     "cfg": site.cfg_hash(), "model": "(hand-made)", "out": out_rel,
                     "translated_at": now_iso(), "duration_s": 0, "hand": True,
-                    **base})
+                    **base, **gl_field(site, old_text, lang)})
                 n_hand += 1
     for lang, rel, why in skipped[:80]:
         print(f"  skipped {lang} {rel}: {why}")
@@ -5630,6 +5950,9 @@ def cmd_config(args, sites):
               + ("  (placement options, tried in this order)"
                  if site.device_options and len(site.device_options) > 1 else ""))
         print(f"  follow_english = {site.follow_english}")
+        print("  glossary = " + (f"{site.glossary_path} ({len(site.glossary.keep)} kept, "
+                                 f"{len(site.glossary.translate)} fixed)"
+                                 if site.glossary else "(none)"))
         src = Rig(site).api_key_source()
         print(f"  api_key = {'(set; from ' + src + ')' if src else '(not set)'}")
     return 0

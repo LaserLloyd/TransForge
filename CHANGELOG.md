@@ -3,6 +3,15 @@
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [SemVer](https://semver.org/) (pre-1.0: minor bumps may change behaviour).
 
+## Unreleased
+
+### Added
+- A glossary (`glossary = "..."` in the site config): terms that are never
+  translated and terms with one fixed translation per language. Protected before
+  the model call, checked after it, and a change re-translates only the pages,
+  sections and catalog strings that contain the term. See `docs/reference.md`.
+- HTML comments are never sent to the model and come out byte-identical.
+
 ## 0.4.0 — 2026-12-02
 
 ### Security

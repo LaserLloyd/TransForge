@@ -75,6 +75,7 @@ Site keys (only meaningful per-site):
 | `link_dirs` | URL path segments treated as internal links (`projects`, `about`, …) |
 | `site_description` | One-paragraph context and tone note injected into prompts |
 | `no_translate` | Brand/technical terms kept verbatim |
+| `glossary` | Path (relative to `root`) of a glossary file: terms kept verbatim and fixed translations per language; see [Glossary](#glossary) |
 | `translate_fields` | Frontmatter keys to translate; all others are copied through |
 | `list_fields` | Subset of `translate_fields` that are arrays; item count must be preserved |
 | `style` | Per-language convention notes (`ja = "Use polite です/ます調 form."`) |
@@ -556,3 +557,37 @@ setting `reasoning_effort = "none"` up front is faster and cheaper.
 Start with `--dry-run`, which lists exactly what would be sent and makes no API
 calls at all.
 
+## Glossary
+
+`glossary = "glossary.toml"` in a site's config names a TOML file that lives with
+the site (a relative path is read from `root`):
+
+```toml
+keep = ["MakoBench", "NSFW+", "VRAM", "Q8_0", "llama.cpp"]   # never translated
+
+[translate."cut-off answer"]                                  # one fixed form per language
+de = "abgebrochene Antwort"
+ja = "途中で切れた回答"
+```
+
+- **Protect.** Before a text goes to the model every occurrence of a term is
+  swapped for a placeholder (the term stays visible inside it as a hint); after
+  the call the fixed form is pasted back, whatever the model did to the hint.
+  Pages (body and frontmatter fields) and catalog strings are covered. A
+  `translate` term with no form for a language is left to the model.
+- **Verify.** A term the output carries less often than the English does fails
+  verification for that page or string, like any other failed check: the English
+  stays. Matching is exact (case sensitive) and by whole word, so list a plural
+  or a capitalised variant as its own term. Terms inside code, HTML comments,
+  tags and addresses are not prose and are neither protected nor checked.
+- **Changes.** Each page and catalog string records the terms (and forms) it was
+  translated under. Adding, removing or re-wording a term makes exactly the pages
+  and strings that contain it stale; on a page only the sections and fields with
+  the term are translated again. The glossary is not part of `cfg_hash`.
+- `no_translate` still works; use the glossary where the output must be enforced.
+
+## HTML comments
+
+A comment (`<!-- ... -->`) in a source page or catalog string is never sent to the
+model and is copied to the translation byte for byte. A heading or blank line
+inside a comment does not cut the page into sections.
