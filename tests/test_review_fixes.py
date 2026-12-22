@@ -448,6 +448,10 @@ class TestPublicModelList(_S):
         self.site = self.make_site(backend="openai", endpoint=self.sf.url, concurrency=1,
                                    api_key_env="TF_TEST_KEY")
         tf.Rig = self._rig
+        # never the machine's own config: it may name a real review service
+        cfg = mock.patch.object(tf, "CONFIG_PATH", os.path.join(self.root, "config.toml"))
+        cfg.start()
+        self.addCleanup(cfg.stop)
         self.sf.route("GET", "/v1/models", 200, {"data": [{"id": self.site.model}]})
 
     def test_keys_test_does_not_claim_what_it_cannot_prove(self):
