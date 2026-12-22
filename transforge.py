@@ -5371,7 +5371,7 @@ def _finish_run(info, rc):
                         "ok": info.get("ok", 0), "fail": info.get("fail", 0),
                         "partial": info.get("partial", False)},
                  info.get("catalogs_deferred"))
-    except (OSError, SystemExit) as e:
+    except (Exception, SystemExit) as e:      # never hide the run's own outcome
         print(f"warning: could not record the run's result ({e})", file=sys.stderr)
 
 
