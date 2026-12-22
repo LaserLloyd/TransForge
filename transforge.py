@@ -6271,7 +6271,7 @@ def pending_items(site):
                 add((rel, "looks_incomplete", hand), lang, now,
                     "looks incomplete: " + "; ".join(soft), command_kind="force",
                     kind="page", page=rel, code="looks_incomplete",
-                    next="read it. If it is right as it is: transforge accept --site "
+                    next="read it. If you correct it, that is all it needs. If it is right as it is: transforge accept --site "
                     f"{site.name} --files {rel} --langs {lang}. If something is missing, "
                     "translate it again" + (" (this copy was made or edited BY HAND: the "
                     "command replaces it, keeping a backup)" if hand else
