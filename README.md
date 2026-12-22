@@ -45,6 +45,8 @@ $EDITOR ~/.config/transforge/config.toml   # set endpoint, model, and your site'
 export TRANSFORGE_LLM_API_KEY=...          # only if your server wants a key
 transforge doctor                # checks the config and the server
 transforge status --all          # offline: which siblings are missing or stale
+transforge pending               # what waits, why, and what happens next
+transforge keys --test           # are the keys there and accepted
 transforge run --site example --dry-run    # lists what would be sent, calls nothing
 transforge run --site example    # translates and verifies
 ```

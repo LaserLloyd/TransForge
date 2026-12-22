@@ -6,11 +6,29 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
 ## Unreleased
 
 ### Added
+- `pending`: what waits for translation, why, for how long and what happens
+  next, in plain words or as `--json`. `status` now starts with a short summary
+  in the same words; its tables are unchanged.
+- `keys`: each credential by name and status, never its value, with `--test`.
+  `env_files` names files a missing key is read from.
+- The verifier also catches English left in a translated page, emptied or cut-off
+  paragraphs, repetition loops and model commentary.
 - A glossary (`glossary = "..."` in the site config): terms that are never
   translated and terms with one fixed translation per language. Protected before
   the model call, checked after it, and a change re-translates only the pages,
   sections and catalog strings whose copy lacks the term. See `docs/reference.md`.
 - HTML comments are never sent to the model and come out byte-identical.
+
+### Fixed
+- How long a copy has been behind is counted from when it first fell behind, not
+  from the English file's last edit, and covers catalog strings.
+- A run cut by its time budget no longer leaves the same pages waiting: oldest
+  first, and catalogs left behind go first on the next run.
+- A run killed between writing a copy and recording it no longer turns the copy
+  into a protected "hand edit".
+- A key the server refuses stops the run and names the key, instead of failing
+  every page; the message no longer names the wrong variable for a cloud backend.
+- `status` and `pending` read large catalogs several times faster.
 
 ## 0.4.0 — 2026-12-02
 

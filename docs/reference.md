@@ -55,6 +55,7 @@ translate_fields = ["title", "excerpt"]
 | `max_tokens_body_retry` | `24000` | Budget on a body-chunk retry |
 | `max_chunk_chars` | `12000` | Chunk size ceiling before a body is split further |
 | `extra_params` | `{}` | Merged verbatim into the completion payload |
+| `env_files` | `[]` | Files with `NAME=value` lines, read for a key the environment does not have (see "Keys") |
 | `api_key` / `api_key_env` | `""` | The server key, or the name of the environment variable holding it (see "Warmup, concurrency, leases"); prefer the variable |
 | `retry_on_verify_fail` | `2` | Same-model retries of a translation that fails verification, before the fallback model |
 | `fallback_model` | `""` | Model tried once after those retries (`""` = none); `studioforge` backend only |
@@ -254,7 +255,9 @@ before being overwritten.
 ## Commands
 
 ```
-transforge status [--site X | --all] [-v]     per-language state table (offline: never contacts the rig)
+transforge status [--site X | --all] [-v]     summary, then per-language state table (offline: never contacts the rig)
+transforge pending [--site X] [--json]        what waits, why, since when, what happens next
+transforge keys [--site X] [--test] [--json]  each key by name and status (never its value)
 transforge plan   [--site X] [--langs ..] [--files ..] [--force] [--follow-english]
 transforge run    [--site X] [--langs ..] [--files ..] [--force] [--dry-run]
                   [--workers N] [--no-warmup] [--limit N] [--follow-english]
@@ -296,6 +299,53 @@ transforge verify --site example
 transforge report --append ~/reports/translations.md
 transforge review --site example --dry-run
 ```
+
+### `pending`
+
+Answers, in plain words: is everything up to date, and if not, which pages (all
+languages of one reason on one line), why each waits, how long it has waited,
+what happens next (the next run retries it, or the exact command to run), and the
+last run's result. Exit 0. Nothing is written.
+
+`--json` carries the same: `up_to_date`, `behind_days_max`, `needs_person` (a
+count), `counts` (`items`, `pages`, `pairs`, `languages`, `board_texts`,
+`needs_person`), `last_run` (with one site; `last_runs` per site), and `items`,
+each with `site`, `kind` (`page` or `board_texts`), `page`, `langs`,
+`all_languages`, `code`, `reason`, `details` (per language), `next`, `command`
+(or null), `needs_person`, `held`, `strings`, `since` and `days`. `code` is one of
+`new_page`, `english_changed`, `glossary_missing`, `number_retry`, `number_held`,
+`field_by_hand`, `check_failed`, `check_failed_waits`, `hand_edited`,
+`untracked`, `board_waiting`, `board_locked`, `board_failed`, `board_unreadable`.
+
+### How long a copy has been behind
+
+`<site>-behind.json` in the state folder records when each pair, and each catalog
+and language, was first seen behind. A further English edit does not reset it;
+the entry goes when the copy matches again. `run` and `report` write it, never
+`--dry-run`. Without the file (first run after an upgrade) the ages start from the
+English files' modification times. `report` counts its "7+ days" from this
+record, and `run` translates the oldest first. A pair that failed in the last 20
+hours goes after all others, then takes its turn by age again. Catalog strings
+come after the pages; when a run had to leave them, the next run does them first.
+
+### A run that is killed
+
+A copy is noted in `<site>-inflight.json` before it is written and recorded in the
+manifest afterwards. If the process dies in between, the next command takes the
+record over, but only when the file is exactly what was about to be written; a
+file changed since is treated as a hand edit, as always. Catalog files need no
+such note: each carries its own record and is replaced in one step.
+
+### Keys
+
+`keys` lists the translation key and, when the review is on, the review key: the
+variable name, where it was read from, `present` / `missing` (with `--test`:
+`accepted` / `refused`), when it last worked, and where to set it. `--test` sends
+one authenticated GET per key that changes nothing. A value is never printed.
+Keys are looked up in the environment, then in the `env_files` listed in the
+config (plain `NAME=value` lines; the files are read, never run), then in
+`api_key`. A key the server refuses during `run` or `review` stops the command
+with exit 2 and a line naming it; no page is counted as failed for it.
 
 ## Switching models
 
@@ -433,6 +483,13 @@ released and the run exits 6; the next slot carries on where it stopped.
 Internal links are rewritten deterministically **after** the model runs, never
 by it: `/projects/foo/` becomes `/ja/projects/foo/` only when
 `content/projects/foo.ja.md` (or `<pages_dir>/foo.ja.md`) exists on disk.
+
+The prose between the tags is judged too: a paragraph or list item left in
+English (quoted text, `<em>`/`<q>`, Markdown quotes and image prompts are
+exempt), an emptied one, one cut to under a seventh of its English, a stretch the
+model repeats four times in a row, and model commentary such as "Here is the
+translation:". Catalog strings are checked for the last two. Swapped link targets
+between two links are not reported: a translation may reorder links.
 
 ## String catalogs (YAML / JSON)
 

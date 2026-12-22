@@ -11,9 +11,15 @@ hand-edited sibling is never overwritten without --force.
 
 Config: ~/.config/transforge/config.toml  ([defaults] + [sites.<name>])
 State:  ~/.local/state/transforge/<site>-manifest.json  (+ backups/, logs)
+        <site>-behind.json (since when each copy is behind, last run's result),
+        <site>-inflight.json (copies written but not yet recorded)
 
 Commands:
-  status   [--site X|--all]                what is current/stale/missing/edited
+  status   [--site X|--all]                a short summary, then what is current/stale/missing/edited
+  pending  [--site X] [--json]             in plain words: what waits, why, for how long,
+                                           and what happens next (exit 0)
+  keys     [--site X] [--test] [--json]    each key by name and status, never its value
+                                           (exit 1: one is missing or refused)
   plan     [--site X] [--langs ..]         list the jobs run would execute
   run      [--site X] [--langs ..] [--files ..] [--force] [--dry-run]
            [--workers N] [--no-warmup] [--limit N]
@@ -35,7 +41,9 @@ Commands:
 
 Auth:   StudioForge API key -> `Authorization: Bearer` on every request:
         $TRANSFORGE_LLM_API_KEY (or $STUDIOFORGE_API_KEY, or `api_key_env` /
-        `api_key` in the config). The old X-MCP-Pin credential was removed in 0.3.0.
+        `api_key` in the config). A key missing from the environment is also
+        looked up in the NAME=value files listed in `env_files`.
+        The old X-MCP-Pin credential was removed in 0.3.0.
 
 Exit codes: 0 ok · 1 translation/verify failures, or a page written with a
             number still missing (not marked current) · 2 usage/config (also:
