@@ -192,9 +192,9 @@ class TestTimeBudget(_Run):
                 clock["t"] += 40.0                 # every model call "takes" 40 s
                 return super().chat(messages, max_tokens, temperature)
         self.rig_class(SlowRig)
-        real = tf.time.time
-        tf.time.time = lambda: clock["t"]
-        self.addCleanup(lambda: setattr(tf.time, "time", real))
+        real = tf.time.monotonic
+        tf.time.monotonic = lambda: clock["t"]
+        self.addCleanup(lambda: setattr(tf.time, "monotonic", real))
         rc, out = self.cmd(tf.cmd_run, stop_after=60)
         self.assertEqual(rc, 6, out)
         self.assertIn("time budget reached", out)
@@ -640,7 +640,7 @@ class TestRepairCommand(_Run):
         # current although block two and nothing else lost "51"
         write(self.sib_abs, fake_ja(self.en).replace("51", "many")
               .replace('title: "Scores 15.3"', 'title: "訳:Scores 15.3"'))
-        rc, out = self.cmd(tf.cmd_accept, files=[self.rel])
+        rc, out = self.cmd(tf.cmd_accept, files=[self.rel], release=True)
         self.assertEqual(self.state(), "CURRENT")
 
     def repair(self, **kw):
@@ -714,7 +714,7 @@ class TestRepairCommand(_Run):
         sib = tf.read_text(self.sib_abs).replace("訳:refused many requests of 93",
                                                  "訳:refused requests of 93")
         write(self.sib_abs, sib.replace("訳:three", "訳:three (51)"))
-        self.cmd(tf.cmd_accept, files=[self.rel])
+        self.cmd(tf.cmd_accept, files=[self.rel], release=True)
         rc, out = self.repair(dry_run=True)
         self.assertIn("nothing to repair", out)
 
@@ -723,7 +723,7 @@ class TestRepairCommand(_Run):
               "<p>one</p>\n\n<p>two</p>\n\n<p>later, 51 again</p>\n")
         write(self.src_abs, en)
         write(self.sib_abs, fake_ja(en).replace("訳:refused 51 requests", "訳:refused requests"))
-        self.cmd(tf.cmd_accept, files=[self.rel])
+        self.cmd(tf.cmd_accept, files=[self.rel], release=True)
         rc, out = self.repair(dry_run=True)
         self.assertIn("1 part(s) to re-translate for the numbers 51", out)
 
@@ -735,7 +735,7 @@ class TestRepairCommand(_Run):
     def test_a_frontmatter_field_is_repaired_too(self):
         write(self.sib_abs, fake_ja(self.en).replace('title: "Scores 15.3"',
                                                      'title: "訳:Scores"'))
-        self.cmd(tf.cmd_accept, files=[self.rel])
+        self.cmd(tf.cmd_accept, files=[self.rel], release=True)
         self.rig_class(FakeRig)
         rc, out = self.repair()
         self.assertEqual(rc, 0, out)

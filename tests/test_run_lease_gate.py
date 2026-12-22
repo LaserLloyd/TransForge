@@ -122,7 +122,7 @@ class TestMidRunRefusal(_RunCase):
     def test_lease_list_refused_mid_run_exits_2_not_6(self):
         ScriptedRig.script = [None, tf.RigAuthError("StudioForge refused the lease list (HTTP 403)")]
         clock = itertools.count(1_000_000, 61)     # every lease_gate is due
-        with mock.patch.object(tf.time, "time", lambda: next(clock)):
+        with mock.patch.object(tf.time, "monotonic", lambda: next(clock)):
             rc, err = self.run_cmd(self.site(), rig_cls=ScriptedRig)
         self.assertEqual(rc, 2)
         self.assertIn("refused the lease list", err)

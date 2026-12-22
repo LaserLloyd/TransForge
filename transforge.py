@@ -70,6 +70,7 @@ import concurrent.futures
 import contextlib
 import copy
 import datetime as _dt
+import errno
 import functools
 import hashlib
 import importlib.metadata
@@ -271,6 +272,14 @@ def key_problem(site):
     return f"{said}: {key_where(names)}"
 
 
+class ServerDown(RuntimeError):
+    """The model server did not give a usable answer (unreachable, timed out,
+    busy, or not speaking the protocol): not the page's fault."""
+
+
+MAX_REPLY_BYTES = 8 * 1024 * 1024     # no reply to a chunk is ever this large
+
+
 class RigAuthError(RuntimeError):
     """StudioForge answered 401/403 to a request whose answer we must have.
 
@@ -390,11 +399,63 @@ def read_text(path):
 def write_atomic(path, text, mode=0o644):
     """Atomic write with explicit world-readable mode (a 0600 file copied to a
     web server answers 403 -- never inherit a restrictive umask here)."""
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(text)
-    os.chmod(tmp, mode)
-    os.replace(tmp, path)
+    # its own temporary name, flushed to disk before the rename, and removed
+    # when anything fails: a full disk leaves the old file and no litter
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+        raise
+
+
+def read_state(path):
+    """A state file's dict. A damaged one is replaced by the previous good copy
+    (`<name>.prev`), with a warning. None when there is neither."""
+    for candidate in (path, path + ".prev"):
+        try:
+            with open(candidate, encoding="utf-8") as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            if candidate == path:
+                return None
+            continue
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict):
+            if candidate != path:
+                print(f"warning: {path} was damaged; using the previous good copy",
+                      file=sys.stderr)
+            return data
+    return None
+
+
+def write_state(path, data):
+    """Replace a state file, keeping what it held as `<name>.prev`."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            old = f.read()
+        json.loads(old)
+    except (OSError, ValueError):
+        pass
+    else:
+        write_atomic(path + ".prev", old, mode=0o600)
+    write_atomic(path, json.dumps(data, indent=1, sort_keys=True), mode=0o600)
+
+
+DISK_ERRNOS = (errno.ENOSPC, errno.EDQUOT, errno.EROFS)
+
+
+def disk_message(e):
+    what = "read-only" if e.errno == errno.EROFS else "full"
+    return (f"the disk is {what} ({e.filename or 'while writing'}): nothing was left "
+            "half-written; make room and run again")
 
 
 # ------------------------------------------------------------------ config
@@ -696,6 +757,7 @@ class SiteConfig:
                   "fallback_prompt_template", "api_key", "api_key_env", "backend",
                   "openai_fallback_model"):
             setattr(self, k, merged[k])
+        self.away = dict(merged.get("away") or {})
         ef = merged.get("env_files") or []
         self.env_files = [ef] if isinstance(ef, str) else [str(x) for x in ef]
         # device_options: the placement options in order; devices: every card
@@ -824,11 +886,9 @@ class Manifest:
         self.lock = threading.Lock()
         self.migrated = 0
         if os.path.isfile(self.path):
-            try:
-                with open(self.path, encoding="utf-8") as f:
-                    data = json.load(f)
-            except (json.JSONDecodeError, UnicodeDecodeError) as e:
-                die(f"manifest is corrupt: {self.path}: {e}\n"
+            data = read_state(self.path)
+            if data is None:
+                die(f"manifest is corrupt and there is no previous good copy: {self.path}\n"
                     f"delete it and re-run `transforge accept --site {site_name} "
                     f"--all` to rebuild from the siblings on disk")
             raw = data.get("entries", {}) if isinstance(data, dict) else {}
@@ -865,9 +925,8 @@ class Manifest:
 
     def save(self):
         with self.lock:
-            write_atomic(self.path, json.dumps(
-                {"version": 1, "saved_at": now_iso(), "entries": self.entries},
-                indent=1, sort_keys=True), mode=0o600)
+            write_state(self.path, {"version": 1, "saved_at": now_iso(),
+                                    "entries": self.entries})
             pending = self._read_journal()
             if pending:
                 self._write_journal({k: v for k, v in pending.items()
@@ -1099,7 +1158,10 @@ class Rig:
         req = urllib.request.Request(self.base + path, data=data,
                                      headers=headers, method=method)
         with _urlopen(req, timeout=timeout) as r:
-            raw = r.read().decode("utf-8")
+            data = r.read(MAX_REPLY_BYTES + 1)     # bounded
+            if len(data) > MAX_REPLY_BYTES:
+                raise ValueError("the server's reply is larger than 8 MB")
+            raw = data.decode("utf-8")
             return json.loads(raw) if raw else {}
 
     def api_key(self):
@@ -1449,15 +1511,17 @@ class Rig:
                     # worker never sleeps through the whole run.
                     time.sleep(min(float(retry), 60.0) if retry else 6 * (attempt + 1))
                     continue
+                if e.code in (429, 502, 503, 504):
+                    raise ServerDown(last_err)
                 raise RuntimeError(last_err)
             except RuntimeError:
                 raise
             except Exception as e:
-                last_err = str(e)
+                last_err = f"{e.__class__.__name__}: {e}"[:300]
                 if attempt < 2:
                     time.sleep(6 * (attempt + 1))
                     continue
-                raise RuntimeError(last_err)
+                raise ServerDown(last_err)
         raise RuntimeError(last_err)
 
 
@@ -2207,7 +2271,7 @@ class Translator:
                             self.translate_chunk(restore_code_spans(part, spans),
                                                  lang, _depth + 1, True)
                             for part in parts)
-                    except (RigLeased, RigAuthError):
+                    except (RigLeased, RigAuthError, ServerDown):
                         raise
                     except RuntimeError:
                         joined = None     # a part would not come back faithful
@@ -2355,7 +2419,7 @@ class Translator:
             n0 = len(self.number_losses)
             try:
                 text = self.translate_chunk(a, lang, 0, True)
-            except (RigLeased, RigAuthError):
+            except (RigLeased, RigAuthError, ServerDown):
                 raise
             except RuntimeError:
                 text = None               # the item would not come back faithful
@@ -2695,10 +2759,18 @@ def foreign_addresses(src, out, lang):
     there -- a model that mangled a URL, a placeholder nobody filled in -- the
     visitor gets a dead link, so this is checked on the WHOLE page, kept
     parts and frontmatter included."""
-    have = page_addresses(src)
+    have = {same_address(a) for a in page_addresses(src)}
     pre = f"/{lang}/"
     return sorted(a for a in page_addresses(out)
-                  if a not in have and not (a.startswith(pre) and a[len(pre) - 1:] in have))
+                  if same_address(a) not in have
+                  and not (a.startswith(pre) and same_address(a[len(pre) - 1:]) in have))
+
+
+_BARE_HOST_RE = re.compile(r"^(https?://[^/?#]+)/$")
+
+
+def same_address(url):
+    return _BARE_HOST_RE.sub(r"\1", url)
 
 
 def attr_targets(text):
@@ -2744,7 +2816,8 @@ def link_target_problems(src_body, out_body, lang, site):
     if dirs:
         got = [b[len(pre):] if b.startswith(pre + "/")
                and re.match(rf"^/(?:{dirs})/", b[len(pre):]) else b for b in got]
-    missing, extra = _multiset(want), _multiset(got)
+    missing = _multiset([same_address(x) for x in want])
+    extra = _multiset([same_address(x) for x in got])
     for t in list(missing):
         n = min(missing[t], extra.get(t, 0))
         missing[t] -= n
@@ -3688,8 +3761,9 @@ def html_shape_deltas(src, out):
     allowed = {}
     for (tag, attrs) in want:
         allowed.setdefault(tag, []).append(set(attrs))
+    layout = {"dir", "lang", "text-anchor"}
     bad = sum(n for (tag, attrs), n in got.items()
-              if not any(set(attrs) <= a for a in allowed.get(tag, [])))
+              if not any(set(attrs) - layout <= a for a in allowed.get(tag, [])))
     if not bad:
         return []
     total = sum(got.values())
@@ -4115,6 +4189,85 @@ def glossary_problems(problems):
     return [p for p in problems if p.startswith(GLOSSARY_PROBLEM_PREFIX)]
 
 
+# ------------------------------------------------------------ away fallback
+# A second path for the days the local model cannot be used. Off unless the
+# owner switches it on in the config ([defaults.away] or [sites.<name>.away],
+# `enabled = true`), it only starts once something has waited `after_hours`,
+# it is capped per run, and it prints what it is about to cost.
+AWAY_AFTER_HOURS = 48
+AWAY_MAX_CHARS = 200_000
+
+
+def away_cost(away, chars):
+    """"about N characters, about X USD", from the price in the config."""
+    price = away.get("usd_per_million_tokens")
+    text = f"about {chars:,} characters of English"
+    if price is None:
+        return text + " (set usd_per_million_tokens to see a price)"
+    # about four characters to a token, read once and written once
+    return text + f", about {chars / 4 * 2 * float(price) / 1e6:.2f} USD"
+
+
+def waiting_hours(site):
+    d = load_behind(site)
+    since = [t for m in (d["pairs"], d["catalogs"]) for t in m.values()
+             if isinstance(t, (int, float))]
+    return (time.time() - min(since)) / 3600 if since else 0.0
+
+
+def away_variant(site):
+    """The site pointed at the fallback service, or None (off, not configured
+    properly, or nothing has waited long enough)."""
+    away = site.away
+    if not away:
+        return None
+    if not away.get("enabled"):
+        print(f"a fallback to {away.get('model', '?')} is configured but off "
+              "([away] enabled = false)", file=sys.stderr)
+        return None
+    need = [k for k in ("endpoint", "model", "api_key_env") if not away.get(k)]
+    if need:
+        print("the [away] fallback is missing: " + ", ".join(need), file=sys.stderr)
+        return None
+    hours = waiting_hours(site)
+    after = float(away.get("after_hours", AWAY_AFTER_HOURS))
+    if hours < after:
+        print(f"the fallback starts once something has waited {after:.0f} h "
+              f"(oldest now: {hours:.0f} h)", file=sys.stderr)
+        return None
+    return site_variant(
+        site, backend="openai", endpoint=away["endpoint"], model=away["model"],
+        api_key_env=away["api_key_env"], api_key="", devices=None, device_options=None,
+        prompt_template=away.get("prompt_template", "instruct"), fallback_model="",
+        extra_params=dict(away.get("extra_params") or {}),
+        temperature=away.get("temperature", 0.3),
+        concurrency=int(away.get("concurrency", 4)))
+
+
+def away_cap(site, jobs, langs, files, cat_pending):
+    """Keep what fits under max_chars, oldest first, and say what it costs."""
+    limit = int(site.away.get("max_chars", AWAY_MAX_CHARS))
+    kept, used = [], 0
+    for job in jobs:
+        n = len(read_text(os.path.join(site.root, job[0])))
+        if used + n > limit:
+            continue
+        kept.append(job)
+        used += n
+    if cat_pending:
+        n = sum(len(t) for spec in catalog_specs(site) if _catalog_selected(spec, files)
+                for lang in langs for _, t in catalog_state(site, spec, lang)["pending"])
+        if used + n > limit:
+            cat_pending = 0
+        else:
+            used += n
+    print(f"AWAY: the local model cannot be used; sending {len(kept)} page job(s)"
+          + (f" and {cat_pending} catalog text(s)" if cat_pending else "")
+          + f" to {site.model} at {site.endpoint}: {away_cost(site.away, used)} "
+          "(switch off with [away] enabled = false)", file=sys.stderr)
+    return kept, cat_pending
+
+
 def site_variant(site, **overrides):
     """A shallow copy of a SiteConfig with a few knobs changed, for a
     single page's recovery attempt. Never mutates the configured site."""
@@ -4515,7 +4668,9 @@ def catalog_state(site, spec, lang, force=False, follow=False, retry_failed=Fals
         if e and e.get("failed") and not isinstance(e.get("text"), str):
             # this exact English failed verification before: it stays English until the
             # English changes or a --force run retries it (never re-sent on every run)
-            if e.get("src") == string_sha(text) and gl_ok and not (force or retry_failed):
+            # (a different model is a different attempt: try it once)
+            if e.get("src") == string_sha(text) and gl_ok and not (force or retry_failed) \
+                    and e.get("model") in (None, site.model):
                 keep[ptr] = e
                 failed.append(ptr)
             else:
@@ -4736,11 +4891,15 @@ def run_catalogs(site, rig, langs, files=None, force=False, workers=1,
             book = {"spec": spec, "lang": lang, "order": st["order"],
                     "entries": kept, "have": have}
             books[(spec["source"], spec["out"], lang)] = book
+            if stamp and (st["dirty"] or st["pending"]):
+                backup_existing(site, os.path.join(site.root, catalog_out_rel(spec, lang)),
+                                stamp)
             if st["dirty"] and not st["pending"]:
                 write_catalog_out(site, spec, lang, book["order"], book["entries"])
             for ptr, text in st["pending"]:
                 tasks.append((book, ptr, text))
     stop = {"v": False}
+    silent = {"n": 0}
 
     def one(task):
         book, ptr, text = task
@@ -4775,6 +4934,16 @@ def run_catalogs(site, rig, langs, files=None, force=False, workers=1,
                 stop["v"] = True
                 res["quota"] = res.get("quota", 0) + 1
             return
+        except ServerDown as e:
+            with lock:
+                res["fail"] += 1
+                silent["n"] += 1
+                if silent["n"] >= 3:
+                    stop["v"] = True
+                    res["down"] = str(e)
+            print(f"WAIT [   CATALOG] {lang} {spec['source']} {ptr}: no usable answer "
+                  f"({str(e)[:160]})", file=sys.stderr)
+            return
         except StringVerifyFailed as e:
             with lock:     # remembered: English stays, not re-sent until the English changes
                 res["fail"] += 1
@@ -4783,6 +4952,7 @@ def run_catalogs(site, rig, langs, files=None, force=False, workers=1,
                     book["entries"][ptr] = {**prev, "follow_failed": string_sha(text)}
                 else:
                     book["entries"][ptr] = {"src": string_sha(text), "failed": str(e)[:200],
+                                            "model": site.model,
                                             **gl_field(site, text, lang, False)}
                     if prev.get("hand_prev"):
                         book["entries"][ptr]["hand_prev"] = prev["hand_prev"]
@@ -4795,6 +4965,7 @@ def run_catalogs(site, rig, langs, files=None, force=False, workers=1,
             print(f"FAIL [   CATALOG] {lang} {spec['source']} {ptr}: {e}", file=sys.stderr)
             return
         with lock:
+            silent["n"] = 0
             prev = book["entries"].get(ptr) or book["have"].get(ptr) or {}
             new = {"src": string_sha(text), "text": out}
             if prev.get("lock") and isinstance(prev.get("text"), str):
@@ -4856,18 +5027,12 @@ _FAIL_LOCK = threading.Lock()
 
 
 def load_failures(site):
-    try:
-        with open(_failures_path(site), encoding="utf-8") as f:
-            d = json.load(f)
-        return d if isinstance(d, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    return read_state(_failures_path(site)) or {}
 
 
 def _save_failures(site, d):
     os.makedirs(STATE_DIR, exist_ok=True)
-    write_atomic(_failures_path(site), json.dumps(d, indent=1, sort_keys=True),
-                 mode=0o600)
+    write_state(_failures_path(site), d)
 
 
 def record_failure(site, rel_src, lang, why, glossary=None):
@@ -4951,12 +5116,7 @@ def _behind_path(site):
 
 def load_behind(site):
     """The state file, or an empty one when it is missing or damaged."""
-    try:
-        with open(_behind_path(site), encoding="utf-8") as f:
-            d = json.load(f)
-    except (OSError, ValueError):
-        d = None
-    d = d if isinstance(d, dict) else {}
+    d = read_state(_behind_path(site)) or {}
     for k in ("pairs", "catalogs"):
         if not isinstance(d.get(k), dict):
             d[k] = {}
@@ -4980,7 +5140,7 @@ def _behind_lock(site):
 
 
 def _save_behind(site, d):
-    write_atomic(_behind_path(site), json.dumps(d, indent=1, sort_keys=True), mode=0o600)
+    write_state(_behind_path(site), d)
 
 
 def catalog_behind(site, follow=False):
@@ -5011,7 +5171,7 @@ def _since_map(site, old, sources, seeded, now):
                     t = min(now, os.path.getmtime(os.path.join(site.root, src)))
                 except OSError:
                     pass
-        out[key] = t
+        out[key] = min(t, now)       # a time in the future is a clock that moved
     return out
 
 
@@ -5051,6 +5211,19 @@ def set_catalogs_deferred(site, value):
         print(f"warning: could not note the catalogs' turn ({e})", file=sys.stderr)
 
 
+def set_hold(site, reason):
+    """Record (or with None, clear) why nothing is being translated."""
+    with _behind_lock(site):
+        d = load_behind(site)
+        old = d.get("hold") or {}
+        if reason is None:
+            d.pop("hold", None)
+        else:
+            d["hold"] = {"reason": str(reason)[:200],
+                         "since": old.get("since") or time.time()}
+        _save_behind(site, d)
+
+
 def note_run(site, last_run, catalogs_deferred=None):
     with _behind_lock(site):
         d = load_behind(site)
@@ -5081,7 +5254,8 @@ def _job_order(fails, since):
                 last = _dt.datetime.fromisoformat(str(f.get("last")).replace("Z", "+00:00"))
                 if last.tzinfo is None:
                     last = last.replace(tzinfo=_dt.timezone.utc)
-                if (now - last).total_seconds() >= FAILED_TURN_S:
+                ago = (now - last).total_seconds()
+                if ago >= FAILED_TURN_S or ago < -3600:     # (or the clock moved back)
                     n = 0
             except (ValueError, TypeError):
                 pass
@@ -5202,6 +5376,14 @@ def _attention_hold(entry, src_sha):
     return None
 
 
+def half_written(text):
+    """An English page that is empty or whose frontmatter is not closed: an
+    editor or a build caught in the middle. Translating it would wipe copies."""
+    if not text.strip():
+        return True
+    return text.startswith("---") and re.search(r"\n---[ \t]*(\r?\n|$)", text[3:]) is None
+
+
 def build_jobs(site, manifest, langs, files, force, follow=False, held=None):
     """-> (jobs, rows). `follow`: EDITED+STALE pairs with a usable section
     baseline become FOLLOW jobs; the others are appended to `held` (a list)
@@ -5209,11 +5391,20 @@ def build_jobs(site, manifest, langs, files, force, follow=False, held=None):
     rows = scan_site(site, manifest)
     jobs = []
     fails = load_failures(site)
+    broken = {}
     for (rel_src, lang), (state, src_sha) in sorted(rows.items()):
         if lang not in langs:
             continue
         if files and rel_src not in files:
             continue
+        if state != "CURRENT":
+            if rel_src not in broken:
+                broken[rel_src] = half_written(read_text(os.path.join(site.root, rel_src)))
+            if broken[rel_src]:
+                if held is not None:
+                    held.append((rel_src, lang, "the English file is empty or "
+                                 "half-written; left alone"))
+                continue
         hold = None if (force and files) else _attention_hold(
             manifest.get(rel_src, lang), src_sha)
         if hold and state in ("STALE", "EDITED+STALE"):
@@ -5323,9 +5514,23 @@ def backfill_baselines(site, manifest, sources=None):
     return n
 
 
-def prune_manifest(manifest, rows):
-    """Forget manifest entries for sources/languages that no longer exist."""
-    removed = manifest.prune({f"{rel_src}|{lang}" for rel_src, lang in rows})
+def prune_keys(site, manifest, rows):
+    """The keys to keep: every pair seen now, and every entry whose copy is
+    still on disk. A content folder that is briefly missing or half-built must
+    not cost the record of a single copy."""
+    keep = {f"{rel_src}|{lang}" for rel_src, lang in rows}
+    for key, entry in manifest.entries.items():
+        rel, _, lang = key.rpartition("|")
+        if os.path.isfile(os.path.join(site.root, entry.get("out") or sibling_path(rel, lang))):
+            keep.add(key)
+    return keep
+
+
+def prune_manifest(manifest, rows, site=None):
+    """Forget manifest entries whose source and copy are both gone."""
+    keep = prune_keys(site, manifest, rows) if site else \
+        {f"{rel_src}|{lang}" for rel_src, lang in rows}
+    removed = manifest.prune(keep)
     if removed:
         manifest.save()
         print(f"pruned {removed} stale manifest entry(ies)")
@@ -5481,6 +5686,8 @@ def _finish_run(info, rc):
         rows = scan_site(site, load_manifest(site))
         note_behind(site, rows)
         incomplete_copies(site, rows, write=True)
+        if info.get("ok"):
+            set_hold(site, None)
         note_run(site, {"finished": now_iso(), "exit": rc,
                         "note": info.get("note") or RUN_NOTES.get(rc, f"exit {rc}"),
                         "ok": info.get("ok", 0), "fail": info.get("fail", 0),
@@ -5498,6 +5705,13 @@ def _cmd_run(args, sites, box, info):
     for l in langs:
         if l not in site.languages:
             die(f"language '{l}' not configured for site {site.name}")
+    # (a listed folder that never held anything is only a config habit; one the
+    # manifest knows pages under has been moved or is half-built)
+    gone = [d for d in site.content_dirs if not os.path.isdir(os.path.join(site.root, d))
+            and any(k.startswith(site_rel(d) + "/") for k in manifest.entries)]
+    if gone:
+        die(f"content folder missing under {site.root}: {', '.join(gone)} (a moved or "
+            "half-built site); nothing was changed")
     files = resolve_files(site, args.files)
     follow = bool(getattr(args, "follow_english", False) or site.follow_english)
     repair = bool(getattr(args, "repair", False))
@@ -5515,13 +5729,22 @@ def _cmd_run(args, sites, box, info):
         jobs, rows = build_jobs(site, manifest, langs, files, args.force,
                                 follow=follow, held=held)
     if not args.dry_run:
-        prune_manifest(manifest, rows)
+        prune_manifest(manifest, rows, site)
         if not repair:
             info.update(site=site, partial=bool(files or args.langs or args.limit))
             try:
                 note_behind(site, rows)
             except OSError as e:
                 print(f"warning: could not record what is behind ({e})", file=sys.stderr)
+    if getattr(args, "stop_after", None) and not files:
+        # a timer run: a page that was killed again and again would only be
+        # killed once more at the end of every run
+        fails = load_failures(site)
+        stuck = [j for j in jobs if int((fails.get(manifest_key(j[0], j[1])) or {})
+                                        .get("open", 0)) >= CUT_OFF_PERSON]
+        jobs = [j for j in jobs if j not in stuck]
+        held += [(j[0], j[1], "was cut off again and again; run it by hand, without "
+                  "--stop-after (--files names it)") for j in stuck]
     if args.limit:
         jobs = jobs[: args.limit]
     retry_failed = bool(getattr(args, "retry_failed", False))
@@ -5608,8 +5831,10 @@ def _cmd_run(args, sites, box, info):
     results = {"ok": 0, "fail": 0, "leased": 0, "attention": 0, "changed": 0}
     lock = threading.Lock()
     rig = None
-    t_start = time.time()
-    lease_state = {"checked": time.time(), "stop": False}
+    t_start = time.monotonic()            # a clock step never cuts or stretches a run
+    lease_state = {"checked": time.monotonic(), "stop": False}
+    unanswered = []                       # pairs since the last answer from the server
+    primary_cfg = site.cfg_hash()
     stop_after = float(getattr(args, "stop_after", None) or 0)
 
     def lease_gate():
@@ -5620,12 +5845,12 @@ def _cmd_run(args, sites, box, info):
         with lock:
             if lease_state["stop"]:
                 return True
-            if stop_after and time.time() - t_start >= stop_after:
+            if stop_after and time.monotonic() - t_start >= stop_after:
                 lease_state["stop"] = lease_state["budget"] = True
                 return True
-            if time.time() - lease_state["checked"] < 60:
+            if time.monotonic() - lease_state["checked"] < 60:
                 return False
-            lease_state["checked"] = time.time()
+            lease_state["checked"] = time.monotonic()
         try:
             lease = _gate_lease(site, rig)
         except RigAuthError as e:
@@ -5651,12 +5876,15 @@ def _cmd_run(args, sites, box, info):
         src_abs = os.path.join(site.root, rel_src)
         out_rel = sibling_path(rel_src, lang)
         out_abs = os.path.join(site.root, out_rel)
-        t0 = time.time()
+        t0 = time.monotonic()
         reuse = plans.get((rel_src, lang))
         if not local and lease_gate():
             with lock:
                 results["leased"] += 1
-            if lease_state.get("budget"):
+            if lease_state.get("down") or lease_state.get("disk"):
+                print(f"SKIP [{state:>18}] {lang} {rel_src}: the run is stopping",
+                      file=sys.stderr)
+            elif lease_state.get("budget"):
                 print(f"SKIP [{state:>18}] {lang} {rel_src}: time budget reached "
                       "(--stop-after); left for the next run", file=sys.stderr)
             else:
@@ -5689,6 +5917,14 @@ def _cmd_run(args, sites, box, info):
                 reuse=reuse, info=info, own=owns.get((rel_src, lang)))
             losses = info.get("numbers") or []
             fm_behind = info.get("fm_behind") or {}
+            if sha256_text(read_text(src_abs)) != sha256_text(source_text):
+                with lock:
+                    results["changed"] += 1
+                print(f"SKIP [{state:>18}] {lang} {rel_src}: the English changed while "
+                      "this run was working on it (the next run takes the new text)",
+                      file=sys.stderr)
+                return
+            src_sha = sha256_text(source_text)
             try:
                 cur_text = read_text(out_abs)
                 cur_sha = sha256_text(cur_text)
@@ -5707,11 +5943,11 @@ def _cmd_run(args, sites, box, info):
             unchanged = cur_text is not None and same_page(cur_text, out_text)
             if unchanged:
                 out_text = cur_text
-            dur = time.time() - t0
+            dur = time.monotonic() - t0
             prev = manifest.get(rel_src, lang) or {}
             entry = {
                 "src_sha": src_sha, "out_sha": sha256_text(out_text),
-                "cfg": site.cfg_hash(), "model": site.model, "out": out_rel,
+                "cfg": primary_cfg, "model": site.model, "out": out_rel,
                 "translated_at": now_iso(), "duration_s": round(dur, 1)}
             entry.update(mark_attention(section_baseline(site, source_text, out_text),
                                         site, source_text, losses))
@@ -5760,6 +5996,10 @@ def _cmd_run(args, sites, box, info):
             manifest.set(rel_src, lang, entry)
             clear_failure(site, rel_src, lang)
             attempt["open"] = False
+            with lock:        # the server answers: what failed before was the page
+                late, unanswered[:] = list(unanswered), []
+            for args_ in late:
+                record_failure(site, *args_)
             with lock:
                 results["ok" if not (losses or fm_behind) else "attention"] += 1
                 if recovered_via:
@@ -5798,6 +6038,28 @@ def _cmd_run(args, sites, box, info):
                 results["leased"] += 1
             if first:
                 print(f"STOP [{state:>18}] {lang} {rel_src}: {e}", file=sys.stderr)
+        except ServerDown as e:
+            with lock:
+                unanswered.append((rel_src, lang, str(e)))
+                results["unanswered"] = results.get("unanswered", 0) + 1
+                if len(unanswered) >= 3 and not lease_state.get("down"):
+                    lease_state.update(stop=True, down=str(e), holder="a silent server")
+                    print(f"STOP the model server stopped answering ({e}); nothing is "
+                          "counted against the pages and the next run tries again",
+                          file=sys.stderr)
+            print(f"WAIT [{state:>18}] {lang} {rel_src}: no usable answer from the "
+                  f"model server ({str(e)[:160]})", file=sys.stderr)
+        except OSError as e:
+            if e.errno not in DISK_ERRNOS:
+                with lock:
+                    results["fail"] += 1
+                print(f"FAIL [{state:>18}] {lang} {rel_src}: {e}", file=sys.stderr)
+                return
+            with lock:
+                first = not lease_state.get("disk")
+                lease_state.update(stop=True, disk=disk_message(e), holder="a full disk")
+            if first:
+                print("STOP " + disk_message(e), file=sys.stderr)
         except RigLeased as e:
             # A mid-run lease refusal is the lease gate firing late: defer the
             # page (not a failure), stop starting new ones, exit 6.
@@ -5839,43 +6101,64 @@ def _cmd_run(args, sites, box, info):
     if local_jobs and not jobs and not cat_pending:
         manifest.save()
         print(f"done: {results['ok']} ok, {results['fail']} failed, 0 deferred "
-              f"(no model call needed) in {time.time() - t_start:.0f}s")
+              f"(no model call needed) in {time.monotonic() - t_start:.0f}s")
         if results["fail"] or results["attention"]:
             return 1
         return 6 if results["changed"] else 0
 
+    def connect():
+        """-> (workers, None), or (None, exit code) when the server cannot be used."""
+        try:
+            if args.no_warmup:
+                # --no-warmup skips the model load, not the benchmark gate: without
+                # this read the first minute of jobs (the in-run gate re-reads only
+                # every 60 s) started with no lease check at all.
+                lease = _gate_lease(site, rig)
+                if lease:
+                    print(f"rig leased by '{lease.get('holder')}' — backing off",
+                          file=sys.stderr)
+                    return None, 6
+                n = max(1, rig.live_parallel(site.model)) if site.concurrency == "auto" \
+                    else max(1, int(site.concurrency))
+                if site.openai:
+                    n = max(1, int(site.concurrency))
+                return n, None
+            return warmup(site, rig), None
+        except urllib.error.HTTPError as e:
+            # reachable, but the server refused: not an unreachable-rig condition
+            print(http_refusal_message(e, site), file=sys.stderr)
+            code = http_refusal_exit_code(e)
+            return None, 4 if e.code >= 500 else code
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            print(f"rig unreachable: {e}", file=sys.stderr)
+            return None, 4
+        except RigAuthError as e:
+            print(str(e), file=sys.stderr)
+            return None, USAGE_ERROR
+        except RuntimeError as e:
+            print(f"warmup failed: {e}", file=sys.stderr)
+            return None, 1
+        except SystemExit as e:
+            if e.code != SITE_BUSY or not site.away.get("enabled"):
+                raise
+            return None, SITE_BUSY
+
     rig = Rig(site)
     if site.devices:
         box.append(rig)       # only a pinned run can hold a lease
-    try:
-        if args.no_warmup:
-            # --no-warmup skips the model load, not the benchmark gate: without
-            # this read the first minute of jobs (the in-run gate re-reads only
-            # every 60 s) started with no lease check at all.
-            lease = _gate_lease(site, rig)
-            if lease:
-                print(f"rig leased by '{lease.get('holder')}' — backing off",
-                      file=sys.stderr)
-                return 6
-            workers = max(1, rig.live_parallel(site.model)) if site.concurrency == "auto" \
-                else max(1, int(site.concurrency))
-            if site.openai:
-                workers = max(1, int(site.concurrency))
-        else:
-            workers = warmup(site, rig)
-    except urllib.error.HTTPError as e:
-        # reachable, but the server refused: not an unreachable-rig condition
-        print(http_refusal_message(e, site), file=sys.stderr)
-        return http_refusal_exit_code(e)
-    except (urllib.error.URLError, OSError) as e:
-        print(f"rig unreachable: {e}", file=sys.stderr)
-        return 4
-    except RigAuthError as e:
-        print(str(e), file=sys.stderr)
-        return USAGE_ERROR
-    except RuntimeError as e:
-        print(f"warmup failed: {e}", file=sys.stderr)
-        return 1
+    workers, code = connect()
+    if code is not None:
+        away = away_variant(site) if code in (4, SITE_BUSY) else None
+        if away is None:
+            return code
+        rig.release_lease()
+        site, rig = away, Rig(away)
+        jobs, cat_pending = away_cap(site, jobs, langs, files, cat_pending)
+        if not jobs and not cat_pending:
+            return code
+        workers, code = connect()
+        if code is not None:
+            return code
     if args.workers:
         workers = max(1, args.workers)
     print(f"workers: {workers}")
@@ -5887,7 +6170,7 @@ def _cmd_run(args, sites, box, info):
             return
         cres = run_catalogs(site, rig, langs, files=files, force=args.force,
                             workers=workers, gate=lease_gate, follow=follow,
-                            retry_failed=retry_failed)
+                            retry_failed=retry_failed, stamp=stamp)
         print(f"catalogs: {cres['ok']} string(s) ok, {cres['fail']} failed (English "
               f"kept for those), {cres['leased']} deferred")
         results["fail"] += cres["fail"]
@@ -5912,7 +6195,13 @@ def _cmd_run(args, sites, box, info):
         set_catalogs_deferred(site, True)
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
         list(ex.map(one, jobs))
-    manifest.save()
+    try:
+        manifest.save()
+    except OSError as e:
+        if e.errno not in DISK_ERRNOS:
+            raise
+        lease_state["disk"] = disk_message(e)
+        print("STOP " + disk_message(e), file=sys.stderr)
     if cat_pending and not first:
         if lease_state["stop"]:
             info["catalogs_deferred"] = True
@@ -5924,7 +6213,7 @@ def _cmd_run(args, sites, box, info):
                         f"{lease_state.get('holder', '?')})")
     elif results["changed"]:
         info["note"] = "put off: a copy was edited while the run worked on it"
-    dur = time.time() - t_start
+    dur = time.monotonic() - t_start
     print(f"done: {results['ok']} ok"
           + (f" ({results['recovered']} self-recovered)" if results.get("recovered") else "")
           + f", {results['fail']} failed, "
@@ -5932,9 +6221,20 @@ def _cmd_run(args, sites, box, info):
              if results["attention"] else "")
           + (f"{results['changed']} left alone (changed during the run), "
              if results["changed"] else "")
-          + f"{results['leased']} deferred ("
-          + ("time budget" if lease_state.get("budget") else "rig leased")
-          + f") in {dur:.0f}s ({workers} workers)")
+          + f"{results['leased']} deferred"
+          + ((" (time budget)" if lease_state.get("budget") else " (rig leased)")
+             if results["leased"] else "")
+          + f" in {dur:.0f}s ({workers} workers)")
+    if lease_state.get("disk"):
+        info["note"] = "stopped: " + lease_state["disk"]
+        return 1
+    if unanswered and not lease_state.get("down") and results["ok"]:
+        for args_ in unanswered:          # others were answered: these are page failures
+            record_failure(site, *args_)
+        results["fail"] += len(unanswered)
+    elif unanswered:
+        info["note"] = "stopped: the model server did not answer"
+        return 4
     if lease_state.get("auth"):
         # the lease list became unreadable mid-run (key revoked/rotated): a
         # credentials problem (2), not a lease to wait out (6), or a scheduler
@@ -6239,6 +6539,23 @@ def incomplete_copies(site, rows, write=False):
     return out
 
 
+def orphan_copies(site):
+    """{english path: [languages]} of copies whose English page is gone."""
+    out = {}
+    for d in site.content_dirs:
+        full = os.path.join(site.root, d)
+        if not os.path.isdir(full):
+            continue
+        names = set(os.listdir(full))
+        for fn in sorted(names):
+            m = LANG_SUFFIX_RE.search(fn)
+            if m and m.group(1) in site.languages:
+                english = fn[:m.start()] + "." + m.group(2)
+                if english not in names:
+                    out.setdefault(site_rel(posixpath.join(d, english)), []).append(m.group(1))
+    return out
+
+
 def pending_items(site):
     manifest = load_manifest(site)
     rows = scan_site(site, manifest)
@@ -6272,7 +6589,7 @@ def pending_items(site):
                     "looks incomplete: " + "; ".join(soft), command_kind="force",
                     kind="page", page=rel, code="looks_incomplete",
                     next="read it. If you correct it, that is all it needs. If it is right as it is: transforge accept --site "
-                    f"{site.name} --files {rel} --langs {lang}. If something is missing, "
+                    f"{site.name} --files {rel} --langs {{langs}}. If something is missing, "
                     "translate it again" + (" (this copy was made or edited BY HAND: the "
                     "command replaces it, keeping a backup)" if hand else
                     " (the copy is backed up and replaced)"), needs_person=True, held=False)
@@ -6282,6 +6599,13 @@ def pending_items(site):
         add((rel, code, held), lang, pair_since[manifest_key(rel, lang)], why,
             command_kind=kind, kind="page", page=rel, code=code, next=nxt,
             needs_person=person, held=held)
+    for rel, langs_ in orphan_copies(site).items():
+        for lang in langs_:
+            add((rel, "orphan", False), lang, now,
+                "the English page is gone (deleted or renamed) but its copy is still "
+                "on the site", kind="page", page=rel, code="orphan",
+                next="delete the copies, or restore the English page", needs_person=True,
+                held=False)
     for k, (spec, lang, st) in sorted(cats.items()):
         src = spec["source"]
         if st["error"]:
@@ -6299,6 +6623,7 @@ def pending_items(site):
         kind = g.pop("_kind")
         g["all_languages"] = len(g["langs"]) == len(site.languages)
         g["command"] = _command(site, kind, g["page"], g["langs"])
+        g["next"] = g["next"].replace("{langs}", " ".join(g["langs"]))
         g["reason"] = g["details"][g["langs"][0]]
         g["days"] = round(age_days(g["since"], now), 1)
         g["since"] = _dt.datetime.fromtimestamp(
@@ -6309,11 +6634,20 @@ def pending_items(site):
 
 
 def collect_pending(sites):
-    items, runs = [], {}
+    items, runs, holds, fallbacks = [], {}, {}, {}
     for site in sites:
         items += pending_items(site)
-        runs[site.name] = load_behind(site).get("last_run")
+        state = load_behind(site)
+        runs[site.name] = state.get("last_run")
+        if state.get("hold"):
+            holds[site.name] = {"reason": state["hold"].get("reason", "?"),
+                                "days": round(age_days(state["hold"].get("since",
+                                                                         time.time())), 1)}
+        if site.away:
+            fallbacks[site.name] = {"enabled": bool(site.away.get("enabled")),
+                                    "model": site.away.get("model")}
     waiting = [i for i in items if i["code"] != "looks_incomplete"]
+    waiting = [i for i in waiting if i["code"] != "orphan"]
     pages = {(i["site"], i["page"]) for i in waiting if i["kind"] == "page"}
     behind = [i["days"] for i in waiting if i["code"] != "untracked"]
     person = sum(1 for i in waiting if i["needs_person"])
@@ -6330,6 +6664,8 @@ def collect_pending(sites):
                    "needs_person": person},
         "last_run": next(iter(runs.values())) if len(runs) == 1 else None,
         "last_runs": runs,
+        "holds": holds,
+        "fallbacks": fallbacks,
         "items": items,
     }
 
@@ -6376,9 +6712,111 @@ def summary_lines(data):
     for name, last in data["last_runs"].items():
         lines.append((f"[{name}] " if len(data["last_runs"]) > 1 else "")
                      + _last_run_words(last))
+    for name, hold in data["holds"].items():
+        lines.append(f"On hold for {_days_words(hold['days'])}: {hold['reason']}. "
+                     + ("Nothing is lost; it catches up when the hold ends."
+                        if not data["up_to_date"] else ""))
+    for name, last in data["last_runs"].items():
+        try:
+            t = _dt.datetime.fromisoformat(str(last["finished"]).replace("Z", "+00:00"))
+            idle = (_dt.datetime.now(_dt.timezone.utc) - t).total_seconds() / 86400
+        except (TypeError, KeyError, ValueError):
+            continue
+        if idle >= 2 and not data["up_to_date"] and name not in data["holds"]:
+            lines.append(f"No run has finished for {int(idle)} days: check the timer "
+                         "and the model server.")
+    for name, fb in data["fallbacks"].items():
+        if not data["up_to_date"] and not fb["enabled"]:
+            lines.append(f"A fallback to {fb['model']} is configured and off "
+                         "([away] enabled = true switches it on).")
     if data["items"]:
         lines.append("What waits and why: transforge pending")
     return lines
+
+
+def backup_index(site):
+    """{path under the site root: [backup stamps, newest first]}."""
+    top = os.path.join(STATE_DIR, "backups", site.name)
+    out = {}
+    if os.path.isdir(top):
+        for stamp in sorted(os.listdir(top), reverse=True):
+            for root, _, names in os.walk(os.path.join(top, stamp)):
+                for name in names:
+                    rel = os.path.relpath(os.path.join(root, name), os.path.join(top, stamp))
+                    out.setdefault(site_rel(rel), []).append(stamp)
+    return out
+
+
+def cmd_restore(args, sites):
+    """Put back a copy that a run replaced. The current file is backed up
+    first, and the restored one counts as hand-edited, so it stays."""
+    site = pick_site(sites, args.site)
+    langs = args.langs or site.languages
+    index = backup_index(site)
+    files = resolve_files(site, args.files)
+    wanted = []
+    if files:
+        specs = {c["source"]: c for c in catalog_specs(site)}
+        for f in files:
+            wanted += [catalog_out_rel(specs[f], lang) if f in specs
+                       else sibling_path(f, lang) for lang in langs]
+    if args.list or not files:
+        shown = [r for r in (wanted or sorted(index)) if r in index]
+        for rel in shown:
+            print(f"{rel}: " + ", ".join(index[rel][:8])
+                  + (f" (+{len(index[rel]) - 8} older)" if len(index[rel]) > 8 else ""))
+        if not shown:
+            print("no backup for that")
+        elif not args.list:
+            print("name what to put back with --files PAGE --langs L [--stamp S]")
+        return 0
+    stamp_now = _dt.datetime.now().strftime("%Y%m%d-%H%M%S") + "-restore"
+    manifest = load_manifest(site, writer=not args.dry_run)
+    n = missing = 0
+    for rel in wanted:
+        stamps = [x for x in index.get(rel, [])
+                  if (x == args.stamp if args.stamp else not x.endswith("-restore"))]
+        if not stamps:
+            print(f"no backup of {rel}" + (f" from {args.stamp}" if args.stamp else ""),
+                  file=sys.stderr)
+            missing += 1
+            continue
+        src = os.path.join(STATE_DIR, "backups", site.name, stamps[0], rel)
+        dst = os.path.join(site.root, rel)
+        print(f"{'would restore' if args.dry_run else 'restored'} {rel} from {stamps[0]}")
+        if args.dry_run:
+            continue
+        text = read_text(src)
+        backup_existing(site, dst, stamp_now)
+        write_atomic(dst, text)
+        for key, entry in list(manifest.entries.items()):
+            if entry.get("out") == rel:
+                manifest.entries[key] = {**entry, "hand": True}
+        n += 1
+    if n:
+        manifest.save()
+    if not args.dry_run:
+        print(f"{n} file(s) restored; what they replaced is in backups/{site.name}/{stamp_now}")
+    return 1 if missing else 0
+
+
+def cmd_hold(args, sites):
+    """Say why nothing is being translated (for a scheduler that skips its
+    runs), so `pending` can tell a person. Cleared by --clear, or by the next
+    run that writes something."""
+    site = pick_site(sites, args.site)
+    if args.clear:
+        set_hold(site, None)
+        print(f"{site.name}: no longer on hold")
+        return 0
+    if not args.reason:
+        hold = load_behind(site).get("hold")
+        print(f"{site.name}: on hold: {hold['reason']}" if hold else
+              f"{site.name}: not on hold")
+        return 0
+    set_hold(site, " ".join(args.reason))
+    print(f"{site.name}: on hold: {' '.join(args.reason)}")
+    return 0
 
 
 def cmd_pending(args, sites):
@@ -6473,6 +6911,15 @@ def site_keys(site, test=False):
     found = [("translation" + (" (cloud API)" if site.openai else " (model server)"),
               rig.api_key_names(), rig.api_key(), rig.api_key_source(),
               site.endpoint.rstrip("/") + ("/v1/models" if site.openai else "/api/leases"))]
+    if site.away.get("api_key_env"):
+        name = site.away["api_key_env"]
+        value, source = os.environ.get(name, "").strip(), f"env {name}"
+        if not value:
+            value, path = env_file_value(site.env_files, name)
+            source = f"{name} in {path}"
+        found.append(("away fallback" + ("" if site.away.get("enabled") else " (off)"),
+                      [name], value, source if value else "",
+                      str(site.away.get("endpoint", "")).rstrip("/") + "/v1/models"))
     rc = _review.load_review_config(site.name, CONFIG_PATH)
     if rc.enabled:
         rc.env_files = site.env_files
@@ -6544,7 +6991,7 @@ def cmd_status(args, sites):
         rows = scan_site(site, manifest)
         # in memory only: `status` holds no lock, and saving here could
         # overwrite what a running job is recording
-        manifest.prune({f"{rel_src}|{lang}" for rel_src, lang in rows})
+        manifest.prune(prune_keys(site, manifest, rows))
         counts = {}
         for (rel_src, lang), (state, _) in rows.items():
             counts.setdefault(lang, {s: 0 for s in STATE_ORDER})[state] += 1
@@ -6639,7 +7086,7 @@ def cmd_accept(args, sites):
     manifest = load_manifest(site, writer=True)
     files = resolve_files(site, args.files)
     langs = args.langs or site.languages
-    n = 0
+    n = kept = 0
     for rel_src in discover_sources(site):
         if files and rel_src not in files:
             continue
@@ -6663,15 +7110,22 @@ def cmd_accept(args, sites):
                     continue
             if state in ("UNTRACKED", "EDITED", "EDITED+STALE", "STALE") \
                     or (args.all and state != "CURRENT"):
-                manifest.set(rel_src, lang, {
+                record = {
                     "src_sha": src_sha,
                     "out_sha": sha256_text(read_text(out_abs)),
                     "cfg": site.cfg_hash(), "model": "(accepted-existing)",
                     "out": out_rel, "translated_at": now_iso(),
-                    "duration_s": 0, "accepted": True})
+                    "duration_s": 0, "accepted": True}
+                if (state in ("EDITED", "EDITED+STALE") or (entry or {}).get("hand")) \
+                        and not getattr(args, "release", False):
+                    record["hand"] = True     # a person's text stays protected
+                    kept += 1
+                manifest.set(rel_src, lang, record)
                 n += 1
     manifest.save()
-    print(f"accepted {n} existing sibling(s) as current")
+    print(f"accepted {n} existing sibling(s) as current"
+          + (f"; {kept} of them hand-edited and still protected (--release hands "
+             "them back to the tool)" if kept else ""))
     return 0
 
 
@@ -6845,10 +7299,22 @@ def cmd_baseline(args, sites):
     return 0
 
 
+# What a published copy may carry that a new translation may not: a paragraph
+# or code mark the English lacks, or an internal link that could now point at
+# the page in the reader's language. Worth a look, not worth holding a publish.
+_ADDED_RE = re.compile(r"^(<p> tags|inline code|<code> tags): (\d+) -> (\d+)$")
+
+
+def is_minor(problem):
+    m = _ADDED_RE.match(problem)
+    return bool(m and int(m.group(3)) > int(m.group(2))) \
+        or problem.startswith("link should be /")
+
+
 def cmd_verify(args, sites):
     site = pick_site(sites, args.site)
     manifest = load_manifest(site)
-    bad = 0
+    bad, behind, fixes, relink = 0, {}, {}, False
     for rel_src in discover_sources(site):
         src = read_text(os.path.join(site.root, rel_src))
         for lang in site.languages:
@@ -6861,12 +7327,33 @@ def cmd_verify(args, sites):
             # there they are a warning, not a reason to hold a publish
             soft = prose_problems(split_frontmatter(src)[1], split_frontmatter(out_text)[1])
             hard = [p for p in problems if p not in soft]
+            state = classify(site, manifest, rel_src, lang)[0]
+            if state in ("STALE", "EDITED+STALE"):
+                # made from an older English: comparing the two says nothing,
+                # except for what no copy may ever carry
+                hard = [p for p in hard if p.startswith("active content")]
+                soft = []
+                if not hard:
+                    behind.setdefault(rel_src, []).append(lang)
+            minor = [p for p in hard if is_minor(p)]
+            hard = [p for p in hard if p not in minor]
+            relink = relink or any(p.startswith("link should be /") for p in minor)
             if hard:
                 bad += 1
+                fixes.setdefault(rel_src, []).append(lang)
                 print(f"BAD {lang} {rel_src}: {'; '.join(hard)}")
+            if minor:
+                print(f"WARN {lang} {rel_src}: {'; '.join(minor)}")
             entry = manifest.get(rel_src, lang) or {}
             if soft and entry.get("prose_ok") != sha256_text(out_text):
                 print(f"WARN {lang} {rel_src}: looks incomplete: {'; '.join(soft)}")
+    for rel, langs_ in behind.items():
+        print(f"BEHIND {rel}: {' '.join(langs_)} (waiting for a run; see `transforge pending`)")
+    for rel, langs_ in fixes.items():
+        print(f"fix: transforge run --force --site {site.name} --files {rel} "
+              f"--langs {' '.join(langs_)}")
+    if relink:
+        print(f"fix (links only, no model): transforge repair --links --site {site.name}")
     print(f"verify: {bad} problem file(s)" if bad else "verify: all structural checks pass")
     return 1 if bad else 0
 
@@ -7304,6 +7791,15 @@ def main():
     p.add_argument("--test", action="store_true",
                    help="ask each service whether it accepts the key (one harmless GET)")
     p.add_argument("--json", action="store_true")
+    p = sub.add_parser("restore", help="put back a copy that a run replaced")
+    common(p, files=True)
+    p.add_argument("--stamp", help="which backup (default: the newest)")
+    p.add_argument("--list", action="store_true")
+    p.add_argument("--dry-run", action="store_true")
+    p = sub.add_parser("hold", help="say why nothing is being translated (--clear)")
+    common(p, langs=False)
+    p.add_argument("reason", nargs="*")
+    p.add_argument("--clear", action="store_true")
     p = sub.add_parser("plan"); common(p, files=True)
     p.add_argument("--force", action="store_true")
     p.add_argument("--follow-english", action="store_true", help=follow_help)
@@ -7367,6 +7863,9 @@ def main():
     p.add_argument("--no-warmup", action="store_true")
     p = sub.add_parser("accept"); common(p, files=True)
     p.add_argument("--all", action="store_true")
+    p.add_argument("--release", action="store_true",
+                   help="hand an edited copy back to the tool: it may be replaced "
+                        "by the next run (by default a person's text stays protected)")
     p = sub.add_parser("verify"); common(p, langs=False)
     p = sub.add_parser(
         "baseline", help="record section baselines (manifest only, never a page)",
@@ -7406,6 +7905,7 @@ def main():
         sys.exit({"init": cmd_init, "doctor": cmd_doctor}[args.cmd](args))
     _, sites = load_config()
     fn = {"status": cmd_status, "pending": cmd_pending, "keys": cmd_keys,
+          "restore": cmd_restore, "hold": cmd_hold,
           "plan": cmd_plan, "run": cmd_run,
           "single": cmd_single, "text": cmd_text, "accept": cmd_accept,
           "verify": cmd_verify, "warmup": cmd_warmup, "models": cmd_models,
@@ -7413,7 +7913,7 @@ def main():
           "report": cmd_report, "config": cmd_config,
           "review": _review.cmd_review}[args.cmd]
     try:
-        writes = (args.cmd in ("run", "repair", "baseline", "accept", "review")
+        writes = (args.cmd in ("run", "repair", "baseline", "accept", "review", "restore")
                   and not getattr(args, "dry_run", False))
         if writes:
             with site_lock(pick_site(sites, args.site).name):
@@ -7432,9 +7932,14 @@ def main():
     except QuotaExhausted as e:
         print(str(e), file=sys.stderr)
         rc = QUOTA_EXHAUSTED
-    except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
+    except (urllib.error.URLError, ConnectionError, TimeoutError, ServerDown) as e:
         print(f"rig unreachable: {e}", file=sys.stderr)
         rc = 4
+    except OSError as e:
+        if e.errno not in DISK_ERRNOS:
+            raise
+        print(disk_message(e), file=sys.stderr)
+        rc = 1
     if args.cmd in ("run", "repair", "single", "text", "accept", "warmup", "review"):
         log_event("command", cmd=args.cmd, exit=rc)
     sys.exit(rc)

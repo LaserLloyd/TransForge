@@ -1476,7 +1476,7 @@ class _FakeHTTPResponse:
     def __init__(self, payload):
         self._payload = json.dumps(payload).encode("utf-8")
 
-    def read(self):
+    def read(self, size=-1):
         return self._payload
 
     def __enter__(self):

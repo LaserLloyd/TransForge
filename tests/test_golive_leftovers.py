@@ -352,7 +352,7 @@ class TestNumberRepairLeavesStyleAlone(_Run):
               f"<figure>\n{style}\n<p>refused 51 requests</p>\n</figure>\n")
         write(self.src_abs, en)
         write(self.sib_abs, fake_ja(en).replace("51", "many"))
-        self.cmd(tf.cmd_accept, files=[self.rel])
+        self.cmd(tf.cmd_accept, files=[self.rel], release=True)
         rc, out = self.cmd(tf.cmd_repair, hand=False)
         self.assertEqual(rc, 0, out)
         text = tf.read_text(self.sib_abs)
@@ -469,7 +469,7 @@ class TestRepairWorksBelowTheBlock(_Run):
         en = "---\ntitle: \"T\"\n---\n\n" + f"<p>{FILLER}</p>\n\n" + rows + "\n"
         write(self.src_abs, en)
         write(self.sib_abs, fake_ja(en).replace("against Astra at $15.62", "against Astra"))
-        self.cmd(tf.cmd_accept, files=[self.rel])
+        self.cmd(tf.cmd_accept, files=[self.rel], release=True)
         self.rigs.clear()
         rc, out = self.cmd(tf.cmd_repair, hand=False)
         self.assertEqual(rc, 0, out)
@@ -483,7 +483,7 @@ class TestAttentionLineAfterTheLastTry(_Run):
         en = "---\ntitle: \"T\"\n---\n\n" + f"<p>{FILLER}</p>\n\n<p>refused 51 requests</p>\n"
         write(self.src_abs, en)
         write(self.sib_abs, fake_ja(en).replace("51", "many"))
-        self.cmd(tf.cmd_accept, files=[self.rel])
+        self.cmd(tf.cmd_accept, files=[self.rel], release=True)
 
         class Eater(FakeRig):
             def chat(self, messages, max_tokens, temperature):
