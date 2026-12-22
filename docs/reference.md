@@ -321,7 +321,8 @@ each with `site`, `kind` (`page` or `catalog`), `page`, `langs`,
 `looks_incomplete` names a copy that is current by its record but where the prose
 checks find something missing; it does not count as waiting (`up_to_date`), and
 `verify` prints it as `WARN` without a non-zero exit. New model output with the
-same finding is still refused. The findings are kept in
+same finding is still refused. `accept --files <page> --langs <lang>`
+records that a flagged copy is right as it is, until its text changes. The findings are kept in
 `<site>-prose.json` by the two texts' hashes (written by `run` and `report`), so
 `pending` and `status` stay quick.
 
@@ -358,8 +359,10 @@ config (plain `NAME=value` lines; the files are read, never run), then in
 `api_key`. A key the server refuses during `run` or `review` stops the command
 with exit 2 and a line naming it; no page is counted as failed for it. A 403
 stops the command only if a harmless read is refused too; otherwise it fails that
-one page. `run --retry-failed` sends the catalog strings kept English once more,
-and nothing else.
+one page. `run --retry-failed` also sends the catalog strings kept English once
+more, next to whatever else is waiting; with `--files <catalog>` only that
+catalog is done. Where a service's model list is public, `keys --test` cannot
+prove a key and says so.
 
 ## Switching models
 

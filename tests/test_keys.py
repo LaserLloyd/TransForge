@@ -62,12 +62,13 @@ class TestKeys(_Keys):
 
     def test_the_test_flag_tells_accepted_from_refused(self):
         os.environ["STUDIOFORGE_API_KEY"] = SECRET
-        self.sf.route("GET", "/api/leases", 200, {"leases": []})
+        self.sf.route("GET", "/api/leases", 200, {"leases": []}, auth=f"Bearer {SECRET}")
         rc, out = self.keys(test=True, as_json=True)
         self.assertEqual(rc, 0, out)
         self.assertEqual(json.loads(out)["keys"][0]["status"], "accepted")
         self.assertIsNotNone(json.loads(out)["keys"][0]["last_worked"])
         self.sf.route("GET", "/api/leases", 401, {"error": {"message": SECRET}})
+        self.sf._srv.auth.clear()
         rc, out = self.keys(test=True)
         self.assertEqual(rc, 1)
         self.assertIn("STUDIOFORGE_API_KEY: REFUSED (HTTP 401)", out)

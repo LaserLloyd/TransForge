@@ -14,7 +14,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
 - The verifier also catches English left in a translated page, emptied or cut-off
   paragraphs, repetition loops and model commentary. For copies already on disk
   `verify` prints these as `WARN`, and `pending` lists them as "looks incomplete".
-- `run --retry-failed`: send only the catalog strings kept English once more.
+- `run --retry-failed`: also send the catalog strings kept English once more.
 - A glossary (`glossary = "..."` in the site config): terms that are never
   translated and terms with one fixed translation per language. Protected before
   the model call, checked after it, and a change re-translates only the pages,

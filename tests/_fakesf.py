@@ -32,6 +32,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                              "headers": self.headers,          # case-insensitive HTTPMessage
                              "body": body})
         status, payload, extra = srv.lookup(self.command, self.path)
+        need = srv.auth.get((self.command, self.path.split("?", 1)[0]))
+        if need and self.headers.get("Authorization") != need:
+            status, payload, extra = 401, {}, {}
         data = (payload if isinstance(payload, (bytes, bytearray))
                 else json.dumps(payload).encode("utf-8"))
         self.send_response(status)
@@ -65,12 +68,15 @@ class FakeStudioForge:
         self._srv = _Server(("127.0.0.1", 0), _Handler)
         self._srv.requests = []
         self._srv.routes = []
+        self._srv.auth = {}
         self.requests = self._srv.requests
         self.url = "http://127.0.0.1:%d" % self._srv.server_address[1]
         self._t = threading.Thread(target=self._srv.serve_forever,
                                    kwargs={"poll_interval": 0.02}, daemon=True)
 
-    def route(self, method, path, status, payload, headers=None, exact=True):
+    def route(self, method, path, status, payload, headers=None, exact=True, auth=None):
+        if auth:
+            self._srv.auth[(method, path)] = auth
         self._srv.routes.insert(0, ((method, path, exact),
                                     (status, payload, headers or {})))
 

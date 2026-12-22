@@ -360,5 +360,137 @@ class TestSmallGuards(_S):
         self.assertEqual(tf.env_file_value([path], "B")[0], "d # e")
 
 
+# ------------------------------------------------------------ second review
+class TestRunsOfEqualBlocks(unittest.TestCase):
+    def cells(self, words):
+        return "<tr>" + "".join(f"<td>{w}</td>" for w in words) + "</tr>"
+
+    def test_short_equal_cells_are_content_whatever_their_length(self):
+        for en, out in [(["No"] * 5, ["Nein"] * 5), (["Yes"] * 4, ["Evet"] * 4),
+                        (["n/a"] * 4, ["nicht zutreffend"] * 4),
+                        (["none", "no", "None", "not any"], ["keine"] * 4)]:
+            self.assertEqual(tf.chatter_and_loops(self.cells(en), self.cells(out)), [], out)
+
+    def test_one_translation_for_different_long_prose_is_a_loop(self):
+        en = [f"Point number {w} is about something else entirely, as you can see."
+              for w in ("one", "two", "three", "four")]
+        self.assertTrue(tf.chatter_and_loops(self.cells(en), self.cells(["Ein Punkt hier."] * 4)))
+
+
+class TestCatalogsAfterAKill(_S):
+    def test_a_killed_page_gives_the_catalogs_the_next_turn(self):
+        write(os.path.join(self.root, "d.yaml"), "a:\n  title: One\n")
+        self.site = self.make_site(catalogs=[{"source": "d.yaml", "out": "i18n/d.{lang}.yaml",
+                                              "select": ["/*/title"]}])
+        write(self.src("aaa"), page("TOOLONG", "a", "b"))
+
+        class Killed(el.FakeRig):
+            def chat(self, *a):
+                raise KeyboardInterrupt
+        tf.Rig = lambda s: Killed(s)
+        with mock.patch.object(tf, "_finish_run"), self.assertRaises(KeyboardInterrupt):
+            self.cmd(tf.cmd_run)
+        self.assertTrue(self.behind()["catalogs_deferred"])
+
+    def test_a_cut_run_keeps_the_hand_text_of_a_string_not_yet_sent(self):
+        write(os.path.join(self.root, "d.yaml"), "a:\n  title: New English\nb:\n  title: Locked new\n")
+        site = self.make_site(follow_english=True, catalogs=[
+            {"source": "d.yaml", "out": "i18n/d.{lang}.yaml", "select": ["/*/title"]}])
+        spec = tf.catalog_specs(site)[0]
+        have = {"/a/title": {"src": tf.string_sha("New English"), "failed": "x",
+                             "hand_prev": {"src": "1", "text": "手書き"}},
+                "/b/title": {"src": "old", "text": "手で固定", "lock": True}}
+        tf.write_catalog_out(site, spec, "ja", list(have), have)
+        tf.run_catalogs(site, el.FakeRig(site), ["ja"], gate=lambda: True,
+                        follow=True, retry_failed=True)
+        out = tf.read_catalog_out(os.path.join(self.root, "i18n/d.ja.yaml"))
+        self.assertEqual(out, have)
+
+
+class TestStuckPage(_S):
+    def setUp(self):
+        super().setUp()
+        for name in ("aaa", "bbb"):
+            write(self.src(name), page("i", "a", "b"))
+        os.utime(self.src("aaa"), (time.time() - 9 * 86400,) * 2)
+        self.rel_a = "content/projects/aaa.md"
+
+    def stuck(self, n, pid=None):
+        tf.note_attempt(self.site, self.rel_a, "ja", n)
+        d = tf.load_failures(self.site)
+        d[f"{self.rel_a}|ja"].update(last="2000-01-01T00:00:00+00:00", pid=pid)
+        tf._save_failures(self.site, d)
+
+    def test_it_stays_last_however_old_its_last_try(self):
+        self.stuck(3)
+        jobs, _ = tf.build_jobs(self.site, self.manifest(), ["ja"], None, False)
+        self.assertEqual(os.path.basename(jobs[-1][0]), "aaa.md")
+
+    def test_a_running_attempt_does_not_hide_three_cuts(self):
+        with mock.patch.object(tf, "site_busy", return_value=True):
+            self.stuck(4, os.getpid())
+            code = {i["page"]: i["code"] for i in self.items()}[self.rel_a]
+            self.assertEqual(code, "cut_off")
+            tf.clear_failure(self.site, self.rel_a, "ja")
+            self.stuck(1, os.getpid())
+            code = {i["page"]: i["code"] for i in self.items()}[self.rel_a]
+            self.assertEqual(code, "in_progress")
+
+
+class TestPublicModelList(_S):
+    def setUp(self):
+        super().setUp()
+        env = mock.patch.dict(os.environ, {"TF_TEST_KEY": "bad"})
+        env.start()
+        self.addCleanup(env.stop)
+        self.sf = FakeStudioForge().__enter__()
+        self.addCleanup(lambda: self.sf.__exit__(None, None, None))
+        self.site = self.make_site(backend="openai", endpoint=self.sf.url, concurrency=1,
+                                   api_key_env="TF_TEST_KEY")
+        tf.Rig = self._rig
+        self.sf.route("GET", "/v1/models", 200, {"data": [{"id": self.site.model}]})
+
+    def test_keys_test_does_not_claim_what_it_cannot_prove(self):
+        rc, out = self.cmd(tf.cmd_keys, test=True, json=False)
+        self.assertIn("TF_TEST_KEY: PRESENT (not proven", out)
+        self.assertNotIn("ACCEPTED", out)
+
+    def test_a_key_that_only_ever_gets_403_stops_the_run(self):
+        self.sf.route("POST", "/v1/chat/completions", 403, {})
+        for name in ("aaa", "bbb", "ccc", "ddd"):
+            write(self.src(name), page("i", "a", "b"))
+        tf.Rig = self._rig
+        rc, out = self.cmd(tf.cmd_run)
+        self.assertEqual(rc, 2, out)
+        self.assertEqual(out.count("FAIL ["), 2, out)
+
+
+class TestDismiss(TestExistingCopies):
+    def test_a_person_can_say_the_copy_is_right(self):
+        (item,) = tf.collect_pending([self.site])["items"]
+        self.assertIn("transforge accept --site t --files", item["next"])
+        self.assertNotIn("BY HAND", item["next"])
+        self.cmd(tf.cmd_accept, files=[self.rel], langs=["de"])
+        self.assertEqual(tf.collect_pending([self.site])["items"], [])
+        self.assertNotIn("WARN", self.cmd(tf.cmd_verify)[1])
+
+    def test_a_hand_made_copy_is_named_as_one(self):
+        m = self.manifest()
+        m.set(self.rel, "de", {**m.get(self.rel, "de"), "hand": True})
+        m.save()
+        (item,) = tf.collect_pending([self.site])["items"]
+        self.assertIn("BY HAND", item["next"])
+
+
+class TestJournalKeepsTheUnsaved(_S):
+    def test_save_drops_only_what_it_recorded(self):
+        m = self.manifest()
+        m.intend("content/projects/a.md", "ja", {"out_sha": "1"})
+        m.intend("content/projects/b.md", "ja", {"out_sha": "2"})
+        m.set("content/projects/a.md", "ja", {"out_sha": "1"})
+        m.save()
+        self.assertEqual(list(m._read_journal()), ["content/projects/b.md|ja"])
+
+
 if __name__ == "__main__":
     unittest.main()

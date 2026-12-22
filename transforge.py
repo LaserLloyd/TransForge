@@ -1080,6 +1080,8 @@ class Rig:
         self.site = site
         self._lease_id = None
         self._active = None           # the placement option this run settled on
+        self.served = False           # a model call has been answered
+        self.forbidden = 0            # 403 answers to model calls
 
     def _req(self, method, path, body=None, need_key=False, timeout=30):
         headers = {"Content-Type": "application/json"}
@@ -1377,7 +1379,12 @@ class Rig:
         """Does a harmless authenticated read refuse the key too? A 403 alone
         can be the service refusing one input."""
         path = "/v1/models" if self.site.openai else "/api/leases"
-        return _probe(self.base + path, self.api_key())[0] == "refused"
+        status = _probe_key(self.base + path, self.api_key())[0]
+        self.forbidden += 1
+        # where the list is public it proves nothing: then a key that has
+        # never had an answer and keeps getting 403 counts as refused
+        return status == "refused" or (status == "unproven" and not self.served
+                                       and self.forbidden >= 3)
 
     def chat(self, messages, max_tokens, temperature):
         payload = {"model": self.site.model, "messages": messages,
@@ -3909,25 +3916,32 @@ def repeated_run(text):
     return ""
 
 
-def _longest_run(blocks):
-    """(length, block) of the longest stretch of identical neighbouring blocks."""
-    best, run, prev = (0, ""), 0, None
-    for x in blocks:
-        run = run + 1 if x == prev else 1
-        prev = x
-        if run >= 4 and run > best[0] and sum(c.isalpha() for c in x) >= 4:
-            best = (run, x)
-    return best
+def _runs(blocks):
+    """(start, length) of every stretch of identical neighbouring blocks."""
+    start = 0
+    for i in range(1, len(blocks) + 1):
+        if i == len(blocks) or blocks[i] != blocks[start]:
+            yield start, i - start
+            start = i
 
 
 def loop_in(src, out):
     """What the translation repeats that the English does not, else "".
-    Judged block by block: equal table cells and list items are content, and
-    only a longer run of them than the English has is a loop."""
+    Judged block by block: equal table cells and list items are content. A run
+    of equal blocks is a loop only where the English at those places is
+    different long prose, or where the copy has blocks the English has not and
+    its run is longer than any of the English."""
     a, b = prose_blocks(src), prose_blocks(out)
-    run, block = _longest_run(b)
-    if run >= 4 and run > _longest_run(a)[0]:
-        return block
+    longest = max((n for _, n in _runs(a)), default=0)
+    for i, n in _runs(b):
+        if n < 4 or sum(c.isalpha() for c in b[i]) < 4:
+            continue
+        if len(b) > len(a) and n > longest:
+            return b[i]
+        if len(a) == len(b):
+            here = a[i:i + n]
+            if len(set(here)) > 1 and any(len(x) >= 40 for x in here):
+                return b[i]
     unit = next((u for u in map(repeated_run, b) if u), "")
     return "" if unit and any(map(repeated_run, a)) else unit
 
@@ -4714,8 +4728,13 @@ def run_catalogs(site, rig, langs, files=None, force=False, workers=1,
             for ptr in st["locked_stale"]:
                 print(f"WARN [   CATALOG] {lang} {spec['source']} {ptr}: locked by hand "
                       "but the English changed (edit it, or remove `lock`)", file=sys.stderr)
+            have = st.get("have") or {}
+            # a string waiting to be sent keeps what the file has for it until
+            # there is something better: a cut run must not drop a hand text
+            kept = {**{ptr: have[ptr] for ptr, _ in st["pending"] if ptr in have},
+                    **st["keep"]}
             book = {"spec": spec, "lang": lang, "order": st["order"],
-                    "entries": dict(st["keep"]), "have": st.get("have") or {}}
+                    "entries": kept, "have": have}
             books[(spec["source"], spec["out"], lang)] = book
             if st["dirty"] and not st["pending"]:
                 write_catalog_out(site, spec, lang, book["order"], book["entries"])
@@ -4891,6 +4910,7 @@ def note_attempt(site, rel_src, lang, delta):
             e["open"] = max(0, int(e.get("open", 0)) + delta)
             if delta > 0:
                 e["last"] = now_iso()
+                e["pid"] = os.getpid()
             if e["open"] or e.get("n"):
                 d[k] = e
             else:
@@ -5020,6 +5040,17 @@ def note_behind(site, rows, cats=None):
     return pairs, catalogs
 
 
+def set_catalogs_deferred(site, value):
+    """Written during a run, not only at its end: a killed run records nothing."""
+    try:
+        with _behind_lock(site):
+            d = load_behind(site)
+            d["catalogs_deferred"] = bool(value)
+            _save_behind(site, d)
+    except OSError as e:
+        print(f"warning: could not note the catalogs' turn ({e})", file=sys.stderr)
+
+
 def note_run(site, last_run, catalogs_deferred=None):
     with _behind_lock(site):
         d = load_behind(site)
@@ -5054,7 +5085,10 @@ def _job_order(fails, since):
                     n = 0
             except (ValueError, TypeError):
                 pass
-        return (n, since.get(k, time.time()), job[0], job[1])
+        # a page that was killed again and again stays last: it would otherwise
+        # take the first place of every night
+        stuck = int(f.get("open", 0)) >= CUT_OFF_PERSON
+        return (stuck, n, since.get(k, time.time()), job[0], job[1])
     return key
 
 
@@ -5872,6 +5906,10 @@ def _cmd_run(args, sites, box, info):
     if first:
         catalogs()
         info["catalogs_deferred"] = False
+        set_catalogs_deferred(site, False)
+    elif cat_pending:
+        # if the pages get this run killed, the catalogs go first next time
+        set_catalogs_deferred(site, True)
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
         list(ex.map(one, jobs))
     manifest.save()
@@ -6069,6 +6107,16 @@ def site_busy(site):
     return False
 
 
+def _alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except PermissionError:
+        return True
+    except (OSError, TypeError, ValueError):
+        return False
+
+
 def _pair_reason(site, manifest, fails, rel, lang, state, src_sha):
     """(code, why, next, command_kind, needs_person, held) for one pair."""
     entry = manifest.get(rel, lang) or {}
@@ -6104,12 +6152,15 @@ def _pair_reason(site, manifest, fails, rel, lang, state, src_sha):
         return ("check_failed_waits", "failed the glossary check: " + str(fail.get("why", "")),
                 "waits for a change of the English or the glossary", "force", True, False)
     cut = int(fail.get("open", 0))
-    if cut and site_busy(site):
-        return ("in_progress", "being translated now", "nothing to do", None, False, False)
+    running = bool(cut) and site_busy(site) and _alive(fail.get("pid"))
+    if running:
+        cut -= 1                     # the attempt under way is not a cut
     if cut >= CUT_OFF_PERSON:
         return ("cut_off", f"was cut off {cut} times before it finished (the page takes "
                 "longer than a timer run allows); needs a person", "run it once by hand, "
                 "without a time limit", "run", True, False)
+    if running:
+        return ("in_progress", "being translated now", "nothing to do", None, False, False)
     if cut:
         return ("cut_off", f"was cut off {cut} time(s) before it finished", NEXT_RUN,
                 None, False, False)
@@ -6211,12 +6262,20 @@ def pending_items(site):
         if state not in BEHIND_PAIR_STATES:
             # current by its record, but is all of it there?
             soft = incomplete.get((rel, lang))
+            entry = manifest.get(rel, lang) or {}
             if soft:
-                add((rel, "looks_incomplete", False), lang, now,
+                copy_sha = sha256_text(read_text(os.path.join(site.root, sibling_path(rel, lang))))
+                if entry.get("prose_ok") == copy_sha:
+                    continue                # a person has looked: it is right
+                hand = bool(entry.get("hand")) or entry.get("out_sha") != copy_sha
+                add((rel, "looks_incomplete", hand), lang, now,
                     "looks incomplete: " + "; ".join(soft), command_kind="force",
                     kind="page", page=rel, code="looks_incomplete",
-                    next="read it; translate it again if something is missing (the "
-                    "copy is backed up and replaced)", needs_person=True, held=False)
+                    next="read it. If it is right as it is: transforge accept --site "
+                    f"{site.name} --files {rel} --langs {lang}. If something is missing, "
+                    "translate it again" + (" (this copy was made or edited BY HAND: the "
+                    "command replaces it, keeping a backup)" if hand else
+                    " (the copy is backed up and replaced)"), needs_person=True, held=False)
             continue
         code, why, nxt, kind, person, held = _pair_reason(
             site, manifest, fails, rel, lang, state, src_sha)
@@ -6396,6 +6455,15 @@ def _probe(url, value):
         return "untested", f"the service could not be reached ({e.__class__.__name__})"
 
 
+def _probe_key(url, value):
+    """_probe for one key, proving that the answer depends on it: a list that
+    is public answers a wrong key too. -> (status, detail), "unproven" then."""
+    status, detail = _probe(url, value)
+    if status == "accepted" and value and not detail and _probe(url, "")[0] == "accepted":
+        return "unproven", "the service answers this check without a key too"
+    return status, detail
+
+
 def site_keys(site, test=False):
     here = os.path.dirname(os.path.realpath(__file__))
     if here not in sys.path:
@@ -6421,9 +6489,9 @@ def site_keys(site, test=False):
                "detail": "", "where_to_set": key_where(names or [name]),
                "last_worked": (seen.get(name) or {}).get("last_worked")}
         if test:
-            status, detail = _probe(url, value)
+            status, detail = _probe_key(url, value)
             if value:
-                row["status"] = status if status != "untested" else "present"
+                row["status"] = status if status in ("accepted", "refused") else "present"
                 row["detail"] = detail
                 if status == "accepted":
                     note_key(name, "last_worked")
@@ -6431,7 +6499,8 @@ def site_keys(site, test=False):
                 elif status == "refused":
                     note_key(name, "last_refused")
                 else:
-                    row["detail"] = "not tested: " + detail
+                    row["detail"] = ("not proven: " if status == "unproven"
+                                     else "not tested: ") + detail
             elif status == "accepted":
                 row["detail"] = "the server answered without one"
             elif status == "refused":
@@ -6581,6 +6650,17 @@ def cmd_accept(args, sites):
             if not os.path.isfile(out_abs):
                 continue
             state, _ = classify(site, manifest, rel_src, lang)
+            entry = manifest.get(rel_src, lang)
+            if files and entry and state in ("CURRENT", "DRIFT", "EDITED"):
+                text = read_text(out_abs)
+                if prose_problems(
+                        split_frontmatter(read_text(os.path.join(site.root, rel_src)))[1],
+                        split_frontmatter(text)[1]):
+                    # "looks incomplete" answered by a person: remembered for
+                    # exactly this text; nothing else about the record changes
+                    manifest.set(rel_src, lang, {**entry, "prose_ok": sha256_text(text)})
+                    n += 1
+                    continue
             if state in ("UNTRACKED", "EDITED", "EDITED+STALE", "STALE") \
                     or (args.all and state != "CURRENT"):
                 manifest.set(rel_src, lang, {
@@ -6767,6 +6847,7 @@ def cmd_baseline(args, sites):
 
 def cmd_verify(args, sites):
     site = pick_site(sites, args.site)
+    manifest = load_manifest(site)
     bad = 0
     for rel_src in discover_sources(site):
         src = read_text(os.path.join(site.root, rel_src))
@@ -6783,7 +6864,8 @@ def cmd_verify(args, sites):
             if hard:
                 bad += 1
                 print(f"BAD {lang} {rel_src}: {'; '.join(hard)}")
-            if soft:
+            entry = manifest.get(rel_src, lang) or {}
+            if soft and entry.get("prose_ok") != sha256_text(out_text):
                 print(f"WARN {lang} {rel_src}: looks incomplete: {'; '.join(soft)}")
     print(f"verify: {bad} problem file(s)" if bad else "verify: all structural checks pass")
     return 1 if bad else 0
@@ -7228,7 +7310,7 @@ def main():
     p = sub.add_parser("run"); common(p, files=True)
     p.add_argument("--retry-failed", action="store_true",
                    help="also send catalog strings kept English after failing the "
-                        "checks once more (nothing else is redone)")
+                        "checks once more (with --files CATALOG nothing else runs)")
     p.add_argument("--follow-english", action="store_true", help=follow_help)
     p.add_argument("--force", action="store_true",
                    help="also (re)translate untracked/edited/current targets "
