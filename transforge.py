@@ -4166,7 +4166,9 @@ def _load_data(path):
     with open(path, encoding="utf-8") as f:
         if path.endswith(".json"):
             return json.load(f)
-        return yaml.safe_load(f)
+        # the C parser when PyYAML has it: the same safe loader, ten times
+        # faster, and `status`/`pending` read every catalog in every language
+        return yaml.load(f, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
 
 
 def _check_spec(site, raw, where):
@@ -5760,9 +5762,230 @@ STATE_ORDER = ["MISSING", "STALE", "EDITED", "EDITED+STALE", "UNTRACKED",
 STATE_W = max(9, max(len(s) for s in STATE_ORDER)) if STATE_ORDER else 9
 
 
+# ------------------------------------------------------------ what is waiting
+# `pending` answers in plain words what `status` only shows as state names:
+# is everything up to date, and if not, what waits, why, for how long, and
+# what happens next. The same answer as JSON drives monitoring.
+NEXT_RUN = "the next run retries it"
+
+
+def _pair_reason(site, manifest, fails, rel, lang, state, src_sha):
+    """(code, why, next, command_kind, needs_person, held) for one pair."""
+    entry = manifest.get(rel, lang) or {}
+    fail = fails.get(manifest_key(rel, lang)) or {}
+    n = int(fail.get("n", 0))
+    if state == "UNTRACKED":
+        return ("untracked", "a copy made by hand, with no record of which English it "
+                "follows; it needs a decision",
+                "keep it (accept) if it matches the English, else translate it again",
+                "untracked", True, False)
+    att = entry.get("attention")
+    if att and entry.get("src_sha") == src_sha and state in ("STALE", "EDITED+STALE"):
+        tries = int(att.get("tries", 0))
+        held = tries >= ATTENTION_MAX_TRIES
+        nums = [str(x) for x in (att.get("numbers") or [])[:8]]
+        if att.get("frontmatter") and not nums:
+            return ("field_by_hand", "the English changed a field this tool does not "
+                    "translate (" + ", ".join(sorted(att["frontmatter"])[:6]) + "); needs "
+                    "a person", "translate that field by hand in the copy", "file", True, held)
+        why = "a number could not be carried over (" + ", ".join(nums) + ")"
+        if held:
+            return ("number_held", why + f" after {tries} tries; needs a person",
+                    "fix the page by hand, or try the repair again", "repair", True, True)
+        return ("number_retry", why, f"the next run tries again (try {tries} of "
+                f"{ATTENTION_MAX_TRIES})", None, False, False)
+    if state == "EDITED+STALE":
+        if not (site.follow_english and can_follow(site, manifest, rel, lang)[0] is not None):
+            return ("hand_edited", "edited by hand and the English has changed since; a "
+                    "run will not touch it", "translate it again (the hand edit is backed "
+                    "up and replaced)", "force", True, False)
+    if state in ("MISSING", "STALE") and fail.get("glossary") \
+            == glossary_fingerprint(site, src_sha, lang) and fail.get("glossary"):
+        return ("check_failed_waits", "failed the glossary check: " + str(fail.get("why", "")),
+                "waits for a change of the English or the glossary", "force", True, False)
+    if n:
+        return ("check_failed", f"failed the checks {n} time(s), last: {fail.get('why', '')}",
+                NEXT_RUN, None, False, False)
+    if state == "MISSING":
+        return ("new_page", "new page, not translated yet", NEXT_RUN, None, False, False)
+    if entry.get("src_sha") == src_sha:
+        return ("glossary_missing", "the copy lacks a fixed term from the glossary",
+                NEXT_RUN, None, False, False)
+    why = "the English changed"
+    if state == "EDITED+STALE":
+        why += " (hand-edited copy: only the changed paragraphs are redone)"
+    return ("english_changed", why, NEXT_RUN, None, False, False)
+
+
+def _command(site, kind, path, langs):
+    who = f"--site {site.name} --files {path} --langs {' '.join(langs)}"
+    return {"force": f"transforge run --force {who}",
+            "repair": f"transforge repair {who}",
+            "untracked": f"transforge accept {who}"}.get(kind)
+
+
+BOARD_KINDS = (
+    ("pending", "board_waiting", "board texts waiting to be translated", NEXT_RUN, False),
+    ("locked_stale", "board_locked", "board texts fixed by hand whose English has "
+     "changed; the site shows English", "edit the text in the language file, or remove "
+     "its `lock`", True),
+    ("failed", "board_failed", "board texts kept in English after failing the checks",
+     "retry them, or fix them by hand in the language file", True),
+)
+
+
+def pending_items(site):
+    manifest = load_manifest(site)
+    rows = scan_site(site, manifest)
+    cats = catalog_behind(site, follow=site.follow_english)
+    _, pair_since, cat_since = behind_since(site, rows, cats)
+    fails = load_failures(site)
+    now = time.time()
+    groups = {}
+
+    def add(key, lang, since, why, strings=0, command_kind=None, **fixed):
+        g = groups.setdefault(key, {"site": site.name, "langs": [], "since": since,
+                                    "strings": 0, "details": {}, "_kind": command_kind,
+                                    **fixed})
+        g["langs"].append(lang)
+        g["since"] = min(g["since"], since)
+        g["strings"] += strings
+        g["details"][lang] = why
+
+    for (rel, lang), (state, src_sha) in sorted(rows.items()):
+        if state not in BEHIND_PAIR_STATES:
+            continue
+        code, why, nxt, kind, person, held = _pair_reason(
+            site, manifest, fails, rel, lang, state, src_sha)
+        add((rel, code, held), lang, pair_since[manifest_key(rel, lang)], why,
+            command_kind=kind, kind="page", page=rel, code=code, next=nxt,
+            needs_person=person, held=held)
+    for k, (spec, lang, st) in sorted(cats.items()):
+        src = spec["source"]
+        if st["error"]:
+            add((src, "board_unreadable"), lang, cat_since[k], st["error"],
+                kind="board_texts", page=src, code="board_unreadable",
+                next="fix the file", needs_person=True, held=False)
+        for field, code, why, nxt, person in BOARD_KINDS:
+            if st[field]:
+                add((src, code), lang, cat_since[k], why, strings=len(st[field]),
+                    command_kind="force" if field == "failed" else None,
+                    kind="board_texts", page=src, code=code, next=nxt,
+                    needs_person=person, held=False)
+    items = []
+    for g in groups.values():
+        kind = g.pop("_kind")
+        g["all_languages"] = len(g["langs"]) == len(site.languages)
+        g["command"] = _command(site, kind, g["page"], g["langs"])
+        g["reason"] = g["details"][g["langs"][0]]
+        g["days"] = round(age_days(g["since"], now), 1)
+        g["since"] = _dt.datetime.fromtimestamp(
+            g["since"], _dt.timezone.utc).isoformat(timespec="seconds")
+        items.append(g)
+    items.sort(key=lambda i: (not i["needs_person"], -i["days"], i["page"], i["code"]))
+    return items
+
+
+def collect_pending(sites):
+    items, runs = [], {}
+    for site in sites:
+        items += pending_items(site)
+        runs[site.name] = load_behind(site).get("last_run")
+    pages = {(i["site"], i["page"]) for i in items if i["kind"] == "page"}
+    behind = [i["days"] for i in items if i["code"] != "untracked"]
+    person = sum(1 for i in items if i["needs_person"])
+    return {
+        "up_to_date": not items,
+        "behind_days_max": max(behind, default=0),
+        "needs_person": person,
+        "counts": {"items": len(items), "pages": len(pages),
+                   "pairs": sum(len(i["langs"]) for i in items if i["kind"] == "page"),
+                   "languages": len({l for i in items for l in i["langs"]}),
+                   "board_texts": sum(i["strings"] for i in items),
+                   "needs_person": person},
+        "last_run": next(iter(runs.values())) if len(runs) == 1 else None,
+        "last_runs": runs,
+        "items": items,
+    }
+
+
+def _days_words(days):
+    if days < 1:
+        return "less than a day"
+    n = int(days)
+    return f"{n} day" + ("" if n == 1 else "s")
+
+
+def _last_run_words(last):
+    if not last:
+        return "Last run: none recorded."
+    try:
+        t = _dt.datetime.fromisoformat(str(last["finished"]).replace("Z", "+00:00"))
+        hours = max(0.0, (_dt.datetime.now(_dt.timezone.utc) - t).total_seconds() / 3600)
+        ago = "less than an hour ago" if hours < 1 else (
+            f"{hours:.0f} h ago" if hours < 48 else f"{hours / 24:.0f} days ago")
+    except (KeyError, ValueError, TypeError):
+        ago = "at an unknown time"
+    return (f"Last run {ago}: {last.get('note', '?')} ({last.get('ok', 0)} written, "
+            f"{last.get('fail', 0)} failed).")
+
+
+def summary_lines(data):
+    """The two or three lines a person needs first."""
+    c = data["counts"]
+    lines = []
+    if data["up_to_date"]:
+        lines.append("Translations: everything is up to date.")
+    else:
+        what = []
+        if c["pages"]:
+            what.append(f"{c['pages']} page(s)")
+        if c["board_texts"]:
+            what.append(f"{c['board_texts']} board text(s)")
+        lines.append("Translations: NOT up to date: " + (" and ".join(what) or "board files")
+                     + f" waiting, the oldest for {_days_words(data['behind_days_max'])}; "
+                     + (f"{data['needs_person']} item(s) need a person."
+                        if data["needs_person"] else "nothing needs a person."))
+    for name, last in data["last_runs"].items():
+        lines.append((f"[{name}] " if len(data["last_runs"]) > 1 else "")
+                     + _last_run_words(last))
+    if not data["up_to_date"]:
+        lines.append("What waits and why: transforge pending")
+    return lines
+
+
+def cmd_pending(args, sites):
+    """Say in plain words what is waiting for translation and why. Exit 0."""
+    targets = [pick_site(sites, args.site)] if args.site else list(sites.values())
+    data = collect_pending(targets)
+    if args.json:
+        print(json.dumps(data, indent=1, ensure_ascii=False))
+        return 0
+    print("\n".join(x for x in summary_lines(data) if not x.startswith("What waits")))
+    total = {t.name: len(t.languages) for t in targets}
+    for title, person in (("Needs a person", True), ("Waiting, no action needed", False)):
+        group = [i for i in data["items"] if i["needs_person"] == person]
+        if not group:
+            continue
+        print(f"\n{title} ({len(group)})")
+        for i in group:
+            langs = (f"all {total[i['site']]} languages" if i["all_languages"]
+                     and total[i["site"]] > 1 else ", ".join(i["langs"]))
+            name = (f"board texts from {i['page']}: {i['strings']}" if i["kind"] ==
+                    "board_texts" else i["page"])
+            print(f"  {name} ({langs}), waiting {_days_words(i['days'])}")
+            print(f"      why:  {i['reason'][:200]}")
+            print(f"      next: {i['next']}")
+            if i["command"]:
+                print(f"      run:  {i['command']}")
+    return 0
+
+
 def cmd_status(args, sites):
     targets = sites.values() if args.all or not args.site else [pick_site(sites, args.site)]
     exit_code = 0
+    targets = list(targets)
+    print("\n".join(summary_lines(collect_pending(targets))) + "\n")
     for site in targets:
         site.glossary_notice()
         manifest = load_manifest(site)
@@ -6495,6 +6718,9 @@ def main():
     follow_help = ("hand-edited siblings whose English changed follow it: only "
                    "the changed sections are re-translated, the rest of the hand "
                    "edit is kept (same as follow_english = true in the config)")
+    p = sub.add_parser("pending", help="what is waiting, why, and what happens next")
+    common(p, langs=False)
+    p.add_argument("--json", action="store_true")
     p = sub.add_parser("plan"); common(p, files=True)
     p.add_argument("--force", action="store_true")
     p.add_argument("--follow-english", action="store_true", help=follow_help)
@@ -6593,7 +6819,7 @@ def main():
     if args.cmd in ("init", "doctor"):      # must work before a valid config exists
         sys.exit({"init": cmd_init, "doctor": cmd_doctor}[args.cmd](args))
     _, sites = load_config()
-    fn = {"status": cmd_status, "plan": cmd_plan, "run": cmd_run,
+    fn = {"status": cmd_status, "pending": cmd_pending, "plan": cmd_plan, "run": cmd_run,
           "single": cmd_single, "text": cmd_text, "accept": cmd_accept,
           "verify": cmd_verify, "warmup": cmd_warmup, "models": cmd_models,
           "baseline": cmd_baseline, "repair": cmd_repair,
