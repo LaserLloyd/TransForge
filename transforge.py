@@ -3810,6 +3810,105 @@ def structure_deltas(src, out):
     return deltas
 
 
+# ------------------------------------------------------------ the prose itself
+# The checks above judge markup, links and numbers. These judge what a reader
+# meets between the tags: a paragraph left in English inside a translated page,
+# a paragraph cut off or emptied, the model stuck repeating itself, or the
+# model talking about its job. Each is narrow on purpose: a false alarm keeps
+# a good page from being published.
+_NOT_PROSE_RE = re.compile(r"(?ms)^```.*?(?:^```[ \t]*$|\Z)|<(pre|code|style|script|svg|blockquote)\b"
+                           r"[^>]*>.*?</\1>|<!--.*?-->")
+_BLOCK_EDGE_RE = re.compile(r"(?i)</?(?:p|li|h[1-6]|ul|ol|table|tr|td|th|div|figure|"
+                            r"figcaption|summary|details|dt|dd)\b[^>]*>|<br\s*/?>|\n[ \t]*\n|"
+                            r"\n(?=[ \t]*(?:[-*+] |\d+\. |#{1,6} |\|))")
+_EMPTY_BLOCK_RE = re.compile(r"(?i)<(p|li|h[2-6]|figcaption)\b[^>]*>(?:\s|&nbsp;)*</\1>")
+CHATTER_RE = re.compile(
+    r"(?im)^(?:[>*_# \t]|<p>)*(?:(?:sure|certainly|okay)[,!.:] *)?(?:"
+    r"here(?: is|'s| are) (?:the |your |my )?(?:translation|translated)|"
+    r"translat(?:ion|ed text) *:|i(?: have|'ve) translated|as an ai\b|"
+    r"note: i(?: have|'ve)? (?:kept|preserved|translated|left)|"
+    r"hier ist die übersetzung|以下(?:は|が)(?:、)?(?:翻訳|日本語訳)|翻訳結果[:：]|"
+    r"以下是(?:翻译|译文)|翻译如下|إليك الترجمة|فيما يلي الترجمة|"
+    r"aquí (?:está|tienes) la traducción|voici la traduction|aqui está a tradução|"
+    r"다음은 번역|번역 결과[:：]|вот перевод|berikut (?:adalah )?terjemahan|"
+    r"dưới đây là bản dịch|işte çeviri)")
+
+
+# Text a page quotes on purpose -- an image prompt, a line to paste, somebody's
+# words -- stays English in every language: <em>/<q> spans, Markdown quotes.
+_QUOTED_RE = re.compile(r"(?s)<(em|q)\b[^>]*>.*?</\1>|(?m:^[ \t]*>[^\n]*$)")
+_QUOTE_STARTS = ('"', "\u201c", "&quot;", "(", "Prompt:", "- \"")
+
+
+def prose_blocks(text):
+    """The visible text of every paragraph, list item, heading or cell."""
+    out = []
+    for piece in _BLOCK_EDGE_RE.split(_NOT_PROSE_RE.sub(" ", text)):
+        piece = " ".join(re.sub(r"<[^>]*>", "", piece or "").split())
+        if piece:
+            out.append(piece)
+    return out
+
+
+def _is_english_prose(block):
+    return (len(re.findall(r"[A-Za-z]{2,}", block)) >= 10
+            and len(_EN_STOP_RE.findall(block)) >= 4)
+
+
+def repeated_run(text):
+    """The unit of a stretch of 12 to 200 characters written four times in a
+    row (a model stuck in a loop), else "". Linear in the text."""
+    text = " ".join(re.sub(r"<[^>]*>", " ", text).split()) + " "
+    seen = {}
+    for i in range(len(text) - 11):
+        at = seen.setdefault(text[i:i + 12], [])
+        at.append(i)
+        if len(at) < 4:
+            continue
+        a, b, c, d = at[-4:]
+        n = b - a
+        # rules, table borders and number rows repeat by nature: ask for words
+        if (n == c - b == d - c and 12 <= n <= 200 and text[a:c + n] == text[b:d + n]
+                and sum(ch.isalpha() for ch in text[a:b]) >= 6):
+            return text[a:b].strip()
+    return ""
+
+
+def chatter_and_loops(src, out):
+    """Problems any translated text can have, however short."""
+    problems = []
+    m = CHATTER_RE.search(out)
+    if m and not CHATTER_RE.search(src):
+        problems.append("model commentary in the translation: "
+                        + repr(m.group(0).strip()[:40]))
+    unit = repeated_run(_NOT_PROSE_RE.sub(" ", out))
+    if unit and not repeated_run(_NOT_PROSE_RE.sub(" ", src)):
+        problems.append("the model repeated itself: " + repr(unit[:40]))
+    return problems
+
+
+def prose_problems(src, out):
+    """chatter_and_loops plus what only a whole body shows. -> [problem]."""
+    problems = chatter_and_loops(src, out)
+    a, b = prose_blocks(src), prose_blocks(out)
+    english = {x for x in prose_blocks(_QUOTED_RE.sub(" ", src))
+               if _is_english_prose(x) and not x.startswith(_QUOTE_STARTS)}
+    left = [x for x in prose_blocks(_QUOTED_RE.sub(" ", out)) if x in english]
+    if left:
+        problems.append(f"{len(left)} paragraph(s) left in English: {left[0][:50]!r}")
+    empty = len(_EMPTY_BLOCK_RE.findall(out)) - len(_EMPTY_BLOCK_RE.findall(src))
+    if empty > 0:
+        problems.append(f"{empty} paragraph(s) or list item(s) came back empty")
+    if len(a) == len(b):
+        for x, y in zip(a, b):
+            # a translation is rarely under a third of its English (Chinese,
+            # the most compact, stays near 0.3); under a seventh is a cut-off
+            if len(x) >= 80 and _is_english_prose(x) and len(y) < len(x) * 0.15:
+                problems.append(f"paragraph cut off: {x[:40]!r} -> {y[:40]!r}")
+                break
+    return problems
+
+
 def verify_structure(src, out, lang, site):
     problems = []
     injected, _ = glossary_deltas(src, out, site)
@@ -3831,6 +3930,7 @@ def verify_structure(src, out, lang, site):
     if fences_src != fences_out and fences_src % 2:     # (even: structure_deltas has it)
         problems.append(f"markdown fences: {fences_src} -> {fences_out}")
     problems += link_target_problems(src_body, out_body, lang, site)
+    problems += prose_problems(src_body, out_body)
     problems += ["address not in the English page: " + a
                  for a in foreign_addresses(src, out, lang)[:5]]
     if site.link_dirs:
@@ -3896,6 +3996,10 @@ def verify_new_parts(parts, fields, source_text, lang, site, out_text=None):
     for name, a, b in structure_deltas(src, out):
         problems.append(f"{name}: {a} -> {b}")
     problems += link_target_problems(src, out, lang, site)
+    problems += prose_problems(src, out)
+    problems += [p for p in chatter_and_loops(
+        "\n".join(a for a, _ in fields), "\n".join(b for _, b in fields))
+        if p not in problems]
     if out_text is not None and raw_block_deltas(source_text, out_text):
         problems.append("style/script blocks that differ from the English: "
                         + "; ".join(raw_block_deltas(source_text, out_text)[:3]))
@@ -4450,6 +4554,7 @@ def string_problems(src, out, lang):
         problems.append("added lines (commentary?)")
     if len(out) > 4 * len(src) + 40:
         problems.append(f"output too long ({len(out)} vs {len(src)})")
+    problems += chatter_and_loops(src, out)
     if "tfspan" in out and "tfspan" not in src:
         problems.append("placeholder markup leaked")
     if nsfw_introduced(src, out):
