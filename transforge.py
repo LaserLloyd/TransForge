@@ -766,6 +766,7 @@ class Manifest:
     def __init__(self, site_name):
         os.makedirs(STATE_DIR, exist_ok=True)
         self.path = os.path.join(STATE_DIR, f"{site_name}-manifest.json")
+        self.journal = os.path.join(STATE_DIR, f"{site_name}-inflight.json")
         self.lock = threading.Lock()
         self.migrated = 0
         if os.path.isfile(self.path):
@@ -813,10 +814,80 @@ class Manifest:
             write_atomic(self.path, json.dumps(
                 {"version": 1, "saved_at": now_iso(), "entries": self.entries},
                 indent=1, sort_keys=True), mode=0o600)
+            pending = self._read_journal()
+            if pending:
+                self._write_journal({k: v for k, v in pending.items()
+                                     if self.entries.get(k) != v})
+
+    # ---- copies written but not yet recorded
+    # A copy is written first and recorded after. A process killed in between
+    # (a scheduler's hard timeout) would leave the tool's own text looking
+    # like a person's edit: protected, and never updated again. So the record
+    # is noted here BEFORE the copy is written, and taken over later only when
+    # the file is byte for byte what was about to be written.
+    def _read_journal(self):
+        try:
+            with open(self.journal, encoding="utf-8") as f:
+                d = json.load(f)
+        except (OSError, ValueError):
+            return {}
+        return d if isinstance(d, dict) else {}
+
+    def _write_journal(self, d):
+        if d:
+            write_atomic(self.journal, json.dumps(d, indent=1, sort_keys=True), mode=0o600)
+        else:
+            with contextlib.suppress(OSError):
+                os.remove(self.journal)
+
+    def intend(self, rel_src, lang, entry):
+        """Call before writing the copy that `entry` describes."""
+        with self.lock:
+            d = self._read_journal()
+            d[manifest_key(rel_src, lang)] = entry
+            self._write_journal(d)
+
+    def recover(self, site, writer=False):
+        """Take over the records of copies a stopped run wrote. A file that
+        was changed since is left alone. `writer`: the caller holds the site
+        lock, so whatever cannot be taken over is dead and is dropped.
+        -> number taken over."""
+        n = 0
+        with self.lock:
+            d = self._read_journal()
+            keep = {}
+            for k, entry in d.items():
+                if not isinstance(entry, dict) or self.entries.get(k) == entry:
+                    continue
+                rel, _, lang = k.rpartition("|")
+                out = os.path.join(site.root, entry.get("out") or sibling_path(rel, lang))
+                try:
+                    same = sha256_text(read_text(out)) == entry.get("out_sha")
+                except (OSError, UnicodeDecodeError):
+                    same = False
+                if same and _entry_stamp(entry) >= _entry_stamp(self.entries.get(k) or {}):
+                    self.entries[k] = entry
+                    keep[k] = entry
+                    n += 1
+            if writer and d:
+                self._write_journal(keep)
+        return n
 
 
 def _entry_stamp(entry):
     return str(entry.get("translated_at") or "") if isinstance(entry, dict) else ""
+
+
+def load_manifest(site, writer=False):
+    """The site's manifest, including copies a stopped run wrote but never
+    recorded. `writer`: under the site lock; the recovery is saved."""
+    manifest = Manifest(site.name)
+    n = manifest.recover(site, writer)
+    if n and writer:
+        print(f"recovered the record of {n} cop{'y' if n == 1 else 'ies'} a stopped "
+              "run had written", file=sys.stderr)
+        manifest.save()
+    return manifest
 
 
 # --------------------------------------------------------------- discovery
@@ -5045,13 +5116,16 @@ def relink_site(site, manifest, langs, files, dry_run):
             if dry_run:
                 continue
             backup_existing(site, out_abs, stamp)
-            write_atomic(out_abs, new)
             e = manifest.get(rel_src, lang)
-            if e is not None:
-                e2 = {**e, "out_sha": sha256_text(new)}
-                if e.get("hand") or e.get("out_sha") != sha256_text(text):
-                    e2["hand"] = True     # still a person's page: stays protected
-                manifest.set(rel_src, lang, e2)
+            if e is None:
+                write_atomic(out_abs, new)
+                continue
+            e2 = {**e, "out_sha": sha256_text(new)}
+            if e.get("hand") or e.get("out_sha") != sha256_text(text):
+                e2["hand"] = True     # still a person's page: stays protected
+            manifest.intend(rel_src, lang, e2)
+            write_atomic(out_abs, new)
+            manifest.set(rel_src, lang, e2)
     if n and not dry_run:
         manifest.save()
     print(f"relink: {n} file(s) {'would change' if dry_run else 'changed'}")
@@ -5071,7 +5145,8 @@ def cmd_repair(args, sites):
     if getattr(args, "links", False):
         site = pick_site(sites, args.site)
         langs = args.langs or site.languages
-        relink_site(site, Manifest(site.name), langs, resolve_files(site, args.files),
+        relink_site(site, load_manifest(site, not args.dry_run), langs,
+                    resolve_files(site, args.files),
                     args.dry_run)
         return 0
     args.repair = True
@@ -5111,7 +5186,7 @@ def _finish_run(info, rc):
     if site is None or rc is None:
         return
     try:
-        note_behind(site, scan_site(site, Manifest(site.name)))
+        note_behind(site, scan_site(site, load_manifest(site)))
         note_run(site, {"finished": now_iso(), "exit": rc,
                         "note": info.get("note") or RUN_NOTES.get(rc, f"exit {rc}"),
                         "ok": info.get("ok", 0), "fail": info.get("fail", 0),
@@ -5124,7 +5199,7 @@ def _finish_run(info, rc):
 def _cmd_run(args, sites, box, info):
     site = pick_site(sites, args.site)
     site.glossary_notice()
-    manifest = Manifest(site.name)
+    manifest = load_manifest(site, writer=not args.dry_run)
     langs = args.langs or site.languages
     for l in langs:
         if l not in site.languages:
@@ -5329,10 +5404,6 @@ def _cmd_run(args, sites, box, info):
             unchanged = cur_text is not None and same_page(cur_text, out_text)
             if unchanged:
                 out_text = cur_text
-            else:
-                with lock:
-                    backup_existing(site, out_abs, stamp)
-                write_atomic(out_abs, out_text)
             dur = time.time() - t0
             prev = manifest.get(rel_src, lang) or {}
             entry = {
@@ -5378,6 +5449,11 @@ def _cmd_run(args, sites, box, info):
                     "tries": tries, "at": now_iso()}
                 if fm_behind:
                     entry["attention"]["frontmatter"] = fm_behind
+            if not unchanged:
+                with lock:
+                    backup_existing(site, out_abs, stamp)
+                manifest.intend(rel_src, lang, entry)
+                write_atomic(out_abs, out_text)
             manifest.set(rel_src, lang, entry)
             clear_failure(site, rel_src, lang)
             with lock:
@@ -5689,7 +5765,7 @@ def cmd_status(args, sites):
     exit_code = 0
     for site in targets:
         site.glossary_notice()
-        manifest = Manifest(site.name)
+        manifest = load_manifest(site)
         rows = scan_site(site, manifest)
         prune_manifest(manifest, rows)
         counts = {}
@@ -5768,7 +5844,7 @@ def cmd_status(args, sites):
 
 def cmd_plan(args, sites):
     site = pick_site(sites, args.site)
-    manifest = Manifest(site.name)
+    manifest = load_manifest(site)
     langs = args.langs or site.languages
     files = resolve_files(site, args.files)
     follow = bool(getattr(args, "follow_english", False) or site.follow_english)
@@ -5783,7 +5859,7 @@ def cmd_plan(args, sites):
 
 def cmd_accept(args, sites):
     site = pick_site(sites, args.site)
-    manifest = Manifest(site.name)
+    manifest = load_manifest(site, writer=True)
     files = resolve_files(site, args.files)
     langs = args.langs or site.languages
     n = 0
@@ -5867,7 +5943,7 @@ def cmd_baseline(args, sites):
         was complete.
     """
     site = pick_site(sites, args.site)
-    manifest = Manifest(site.name)
+    manifest = load_manifest(site, writer=not args.dry_run)
     sources = discover_sources(site)
     n_cur = backfill_baselines(site, manifest, sources)
     index = {}
@@ -6107,7 +6183,7 @@ def cmd_report(args, sites):
     total_unknown = 0
     total_attention = 0
     for site in sites.values():
-        manifest = Manifest(site.name)
+        manifest = load_manifest(site)
         try:
             rows = scan_site(site, manifest)
         except Exception as e:

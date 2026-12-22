@@ -398,7 +398,7 @@ def cmd_review(args, sites):
               file=sys.stderr)
         return EXIT_NO_KEY
 
-    manifest = tfmod.Manifest(site.name)
+    manifest = tfmod.load_manifest(site, writer=not args.dry_run)
     langs = args.langs or site.languages
     for lang in langs:
         if lang not in site.languages:
@@ -577,17 +577,19 @@ def cmd_review(args, sites):
                 exit_code = 1
                 continue
             tfmod.backup_existing(site, out_abs, stamp)
-            tfmod.write_atomic(out_abs, new_text)
             new_parts, _, _ = extract_sections(new_text, rc.sections)
             new_common = {k: new_parts[k] for k in src_common if k in new_parts}
-            manifest.set(rel_src, lang, {
+            record = {
                 **entry,
                 "src_sha": entry.get("src_sha") or src_sha,
                 "out_sha": tfmod.sha256_text(new_text),
                 "out": out_rel,
                 "review": {"sha": sections_sha(src_common, new_common, rc),
                            "model": rc.model, "at": tfmod.now_iso(),
-                           "changed": sorted(changed)}})
+                           "changed": sorted(changed)}}
+            manifest.intend(rel_src, lang, record)
+            tfmod.write_atomic(out_abs, new_text)
+            manifest.set(rel_src, lang, record)
             manifest.save()
             stats["reviewed"] += 1
             stats["changed"] += 1
