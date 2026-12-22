@@ -128,7 +128,7 @@ class TestCatalogTurn(_Behind):
         d["catalogs"] = {k: time.time() - 4 * DAY for k in d["catalogs"]}
         with open(os.path.join(tf.STATE_DIR, "t-behind.json"), "w") as f:
             json.dump(d, f)
-        self.assertIn("1 board text(s) kept English after failing the checks (oldest 4 days)",
+        self.assertIn("1 catalog text(s) kept English after failing the checks (oldest 4 days)",
                       self.report())
 
 

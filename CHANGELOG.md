@@ -12,7 +12,9 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
 - `keys`: each credential by name and status, never its value, with `--test`.
   `env_files` names files a missing key is read from.
 - The verifier also catches English left in a translated page, emptied or cut-off
-  paragraphs, repetition loops and model commentary.
+  paragraphs, repetition loops and model commentary. For copies already on disk
+  `verify` prints these as `WARN`, and `pending` lists them as "looks incomplete".
+- `run --retry-failed`: send only the catalog strings kept English once more.
 - A glossary (`glossary = "..."` in the site config): terms that are never
   translated and terms with one fixed translation per language. Protected before
   the model call, checked after it, and a change re-translates only the pages,
@@ -26,6 +28,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
   first, and catalogs left behind go first on the next run.
 - A run killed between writing a copy and recording it no longer turns the copy
   into a protected "hand edit".
+- A page too long for a timer slot no longer blocks the pages behind it.
+- `status` no longer writes the manifest (it holds no lock).
 - A key the server refuses stops the run and names the key, instead of failing
   every page; the message no longer names the wrong variable for a cloud backend.
 - `status` and `pending` read large catalogs several times faster.

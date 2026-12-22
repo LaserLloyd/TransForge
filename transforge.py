@@ -12,7 +12,8 @@ hand-edited sibling is never overwritten without --force.
 Config: ~/.config/transforge/config.toml  ([defaults] + [sites.<name>])
 State:  ~/.local/state/transforge/<site>-manifest.json  (+ backups/, logs)
         <site>-behind.json (since when each copy is behind, last run's result),
-        <site>-inflight.json (copies written but not yet recorded)
+        <site>-inflight.json (copies written but not yet recorded),
+        <site>-prose.json (what the prose checks found, by text hashes)
 
 Commands:
   status   [--site X|--all]                a short summary, then what is current/stale/missing/edited
@@ -69,6 +70,7 @@ import concurrent.futures
 import contextlib
 import copy
 import datetime as _dt
+import functools
 import hashlib
 import importlib.metadata
 import json
@@ -241,8 +243,10 @@ def env_file_value(paths, name):
                     if not sep or k.removeprefix("export ").strip() != name:
                         continue
                     v = v.strip()
-                    if len(v) > 1 and v[0] == v[-1] and v[0] in "'\"":
-                        v = v[1:-1]
+                    if v[:1] in ("'", '"') and v.find(v[0], 1) > 0:
+                        v = v[1:v.find(v[0], 1)]
+                    else:
+                        v = re.split(r"\s+#", v)[0].rstrip()
                     if v:
                         return v, path
         except (OSError, UnicodeDecodeError):
@@ -1369,6 +1373,12 @@ class Rig:
             time.sleep(3)
         raise RuntimeError(f"model not ready after {timeout_s}s: {model_id}")
 
+    def key_refused(self):
+        """Does a harmless authenticated read refuse the key too? A 403 alone
+        can be the service refusing one input."""
+        path = "/v1/models" if self.site.openai else "/api/leases"
+        return _probe(self.base + path, self.api_key())[0] == "refused"
+
     def chat(self, messages, max_tokens, temperature):
         payload = {"model": self.site.model, "messages": messages,
                    "max_tokens": max_tokens, "temperature": temperature}
@@ -1404,6 +1414,7 @@ class Rig:
                     raise RuntimeError(
                         f"wrong model served: asked {self.site.model!r}, got {served!r}")
                 msg = data["choices"][0]["message"]
+                self.served = True            # the key got a real answer
                 msg["content"] = re.sub(r"<think>.*?</think>", "",
                                         msg.get("content") or "", flags=re.DOTALL).strip()
                 return data
@@ -1415,7 +1426,7 @@ class Rig:
                         "exhausted (5-hour/weekly limit). Not retrying; run again "
                         "after the window resets.")
                 code, retry, lease, body = sf_error(e)
-                if e.code in (401, 403):
+                if e.code == 401 or e.code == 403 and self.key_refused():
                     raise RigAuthError(f"HTTP {e.code} from {self.base}: "
                                        + key_problem(self.site))
                 last_err = f"HTTP {e.code} [{code or '-'}]: {body[:300]!r}"
@@ -3827,7 +3838,7 @@ def structure_deltas(src, out):
 _NOT_PROSE_RE = re.compile(r"(?ms)^```.*?(?:^```[ \t]*$|\Z)|<(pre|code|style|script|svg|blockquote)\b"
                            r"[^>]*>.*?</\1>|<!--.*?-->")
 _BLOCK_EDGE_RE = re.compile(r"(?i)</?(?:p|li|h[1-6]|ul|ol|table|tr|td|th|div|figure|"
-                            r"figcaption|summary|details|dt|dd)\b[^>]*>|<br\s*/?>|\n[ \t]*\n|"
+                            r"figcaption|summary|details|dt|dd)\b[^>]*>|<br\s*/?>|\n[ \t]*\n|\||"
                             r"\n(?=[ \t]*(?:[-*+] |\d+\. |#{1,6} |\|))")
 _EMPTY_BLOCK_RE = re.compile(r"(?i)<(p|li|h[2-6]|figcaption)\b[^>]*>(?:\s|&nbsp;)*</\1>")
 CHATTER_RE = re.compile(
@@ -3836,7 +3847,7 @@ CHATTER_RE = re.compile(
     r"translat(?:ion|ed text) *:|i(?: have|'ve) translated|as an ai\b|"
     r"note: i(?: have|'ve)? (?:kept|preserved|translated|left)|"
     r"hier ist die übersetzung|以下(?:は|が)(?:、)?(?:翻訳|日本語訳)|翻訳結果[:：]|"
-    r"以下是(?:翻译|译文)|翻译如下|إليك الترجمة|فيما يلي الترجمة|"
+    r"以下是(?:翻译|译文)(?=[:：]|[ \t]*(?:</p>)?$)|翻译如下|إليك الترجمة|فيما يلي الترجمة|"
     r"aquí (?:está|tienes) la traducción|voici la traduction|aqui está a tradução|"
     r"다음은 번역|번역 결과[:：]|вот перевод|berikut (?:adalah )?terjemahan|"
     r"dưới đây là bản dịch|işte çeviri)")
@@ -3848,6 +3859,7 @@ _QUOTED_RE = re.compile(r"(?s)<(em|q)\b[^>]*>.*?</\1>|(?m:^[ \t]*>[^\n]*$)")
 _QUOTE_STARTS = ('"', "\u201c", "&quot;", "(", "Prompt:", "- \"")
 
 
+@functools.lru_cache(maxsize=512)       # one English page is judged once per language
 def prose_blocks(text):
     """The visible text of every paragraph, list item, heading or cell."""
     out = []
@@ -3855,7 +3867,7 @@ def prose_blocks(text):
         piece = " ".join(re.sub(r"<[^>]*>", "", piece or "").split())
         if piece:
             out.append(piece)
-    return out
+    return tuple(out)
 
 
 def _is_english_prose(block):
@@ -3863,10 +3875,25 @@ def _is_english_prose(block):
             and len(_EN_STOP_RE.findall(block)) >= 4)
 
 
+_SHORT_LOOP_RE = re.compile(r"(.{2,11}?)\1{7,}", re.S)
+SHORT_LOOP_CHARS = 100        # a short unit must also fill this much
+
+
 def repeated_run(text):
-    """The unit of a stretch of 12 to 200 characters written four times in a
-    row (a model stuck in a loop), else "". Linear in the text."""
+    """The unit of a stretch a model stuck in a loop writes inside one block:
+    12 to 200 characters four times in a row, or a shorter one at least eight
+    times over a hundred characters. Else ""."""
+    if len(text) < 47:            # too short to hold either kind of loop
+        return ""
     text = " ".join(re.sub(r"<[^>]*>", " ", text).split()) + " "
+    # four copies of a unit repeat most of its 12-character windows: without
+    # that many repeats there is nothing to look for (the fast way out)
+    n_windows = len(text) - 11
+    if n_windows - len({text[i:i + 12] for i in range(n_windows)}) < 20:
+        return ""
+    for m in _SHORT_LOOP_RE.finditer(text):
+        if len(m.group(0)) >= SHORT_LOOP_CHARS and sum(c.isalpha() for c in m.group(1)) >= 2:
+            return m.group(1).strip()
     seen = {}
     for i in range(len(text) - 11):
         at = seen.setdefault(text[i:i + 12], [])
@@ -3875,11 +3902,34 @@ def repeated_run(text):
             continue
         a, b, c, d = at[-4:]
         n = b - a
-        # rules, table borders and number rows repeat by nature: ask for words
+        # rules and number rows repeat by nature: ask for words
         if (n == c - b == d - c and 12 <= n <= 200 and text[a:c + n] == text[b:d + n]
                 and sum(ch.isalpha() for ch in text[a:b]) >= 6):
             return text[a:b].strip()
     return ""
+
+
+def _longest_run(blocks):
+    """(length, block) of the longest stretch of identical neighbouring blocks."""
+    best, run, prev = (0, ""), 0, None
+    for x in blocks:
+        run = run + 1 if x == prev else 1
+        prev = x
+        if run >= 4 and run > best[0] and sum(c.isalpha() for c in x) >= 4:
+            best = (run, x)
+    return best
+
+
+def loop_in(src, out):
+    """What the translation repeats that the English does not, else "".
+    Judged block by block: equal table cells and list items are content, and
+    only a longer run of them than the English has is a loop."""
+    a, b = prose_blocks(src), prose_blocks(out)
+    run, block = _longest_run(b)
+    if run >= 4 and run > _longest_run(a)[0]:
+        return block
+    unit = next((u for u in map(repeated_run, b) if u), "")
+    return "" if unit and any(map(repeated_run, a)) else unit
 
 
 def chatter_and_loops(src, out):
@@ -3889,8 +3939,8 @@ def chatter_and_loops(src, out):
     if m and not CHATTER_RE.search(src):
         problems.append("model commentary in the translation: "
                         + repr(m.group(0).strip()[:40]))
-    unit = repeated_run(_NOT_PROSE_RE.sub(" ", out))
-    if unit and not repeated_run(_NOT_PROSE_RE.sub(" ", src)):
+    unit = loop_in(src, out)
+    if unit:
         problems.append("the model repeated itself: " + repr(unit[:40]))
     return problems
 
@@ -4424,7 +4474,7 @@ def write_catalog_out(site, spec, lang, order, entries):
     write_atomic(path, head + body)
 
 
-def catalog_state(site, spec, lang, force=False, follow=False):
+def catalog_state(site, spec, lang, force=False, follow=False, retry_failed=False):
     """-> {state, total, pending [(ptr, text)], keep {ptr: entry}, locked_stale,
     dirty, error}. state: MISSING / STALE / CURRENT / ERROR.
 
@@ -4451,7 +4501,7 @@ def catalog_state(site, spec, lang, force=False, follow=False):
         if e and e.get("failed") and not isinstance(e.get("text"), str):
             # this exact English failed verification before: it stays English until the
             # English changes or a --force run retries it (never re-sent on every run)
-            if e.get("src") == string_sha(text) and gl_ok and not force:
+            if e.get("src") == string_sha(text) and gl_ok and not (force or retry_failed):
                 keep[ptr] = e
                 failed.append(ptr)
             else:
@@ -4485,19 +4535,20 @@ def _catalog_selected(spec, files):
     return not files or spec["source"] in files
 
 
-def catalog_pending(site, langs, files=None, follow=False):
-    return sum(len(catalog_state(site, s, l, follow=follow)["pending"])
+def catalog_pending(site, langs, files=None, follow=False, retry_failed=False):
+    return sum(len(catalog_state(site, s, l, follow=follow,
+                                 retry_failed=retry_failed)["pending"])
                for s in catalog_specs(site) if _catalog_selected(s, files) for l in langs)
 
 
-def print_catalog_plan(site, langs, files, force, follow=False):
+def print_catalog_plan(site, langs, files, force, follow=False, retry_failed=False):
     n = 0
     for spec in catalog_specs(site):
         if not _catalog_selected(spec, files):
             continue
         for lang in langs:
             st = catalog_state(site, spec, lang, force=force and bool(files),
-                               follow=follow)
+                               follow=follow, retry_failed=retry_failed)
             if st["pending"]:
                 n += 1
                 print(f"{st['state'] + '(' + str(len(st['pending'])) + ')':>18} {lang} "
@@ -4643,7 +4694,7 @@ def translate_string(site, rig, text, lang):
 
 
 def run_catalogs(site, rig, langs, files=None, force=False, workers=1,
-                 gate=None, stamp=None, follow=False):
+                 gate=None, stamp=None, follow=False, retry_failed=False):
     """Translate every pending catalog string. Saves after every string, so a
     budget cut keeps what finished. -> {ok, fail, leased, locked_stale}."""
     res = {"ok": 0, "fail": 0, "leased": 0, "locked_stale": 0}
@@ -4654,7 +4705,7 @@ def run_catalogs(site, rig, langs, files=None, force=False, workers=1,
             continue
         for lang in langs:
             st = catalog_state(site, spec, lang, force=force and bool(files),
-                               follow=follow)
+                               follow=follow, retry_failed=retry_failed)
             if st["error"]:
                 print(f"FAIL [   CATALOG] {lang} {st['error']}", file=sys.stderr)
                 res["fail"] += 1
@@ -4810,6 +4861,7 @@ def record_failure(site, rel_src, lang, why, glossary=None):
         e.pop("glossary", None)
         if glossary:
             e["glossary"] = glossary
+        e.pop("open", None)
         e.update(n=int(e.get("n", 0)) + 1, last=now_iso(), why=str(why)[:200])
         d[k] = e
         _save_failures(site, d)
@@ -4820,6 +4872,32 @@ def clear_failure(site, rel_src, lang):
         d = load_failures(site)
         if d.pop(manifest_key(rel_src, lang), None) is not None:
             _save_failures(site, d)
+
+
+def note_attempt(site, rel_src, lang, delta):
+    """+1 before a pair's first model call, -1 when the attempt ends without a
+    result (deferred, leased). A result clears or replaces the count; only a
+    process killed mid-page leaves it, so the pair is then queued like a
+    failed one and a page too long for a timer slot cannot block the rest."""
+    try:
+        with _FAIL_LOCK:
+            d = load_failures(site)
+            k = manifest_key(rel_src, lang)
+            e = d.get(k)
+            if e is None:
+                if delta < 0:
+                    return
+                e = {"n": 0, "first": now_iso()}
+            e["open"] = max(0, int(e.get("open", 0)) + delta)
+            if delta > 0:
+                e["last"] = now_iso()
+            if e["open"] or e.get("n"):
+                d[k] = e
+            else:
+                d.pop(k, None)
+            _save_failures(site, d)
+    except OSError as err:
+        print(f"warning: could not note an attempt ({err})", file=sys.stderr)
 
 
 def can_follow(site, manifest, rel_src, lang):
@@ -4966,7 +5044,7 @@ def _job_order(fails, since):
     def key(job):
         k = manifest_key(job[0], job[1])
         f = fails.get(k) or {}
-        n = int(f.get("n", 0))
+        n = int(f.get("n", 0)) + int(f.get("open", 0))
         if n:
             try:
                 last = _dt.datetime.fromisoformat(str(f.get("last")).replace("Z", "+00:00"))
@@ -5363,9 +5441,12 @@ def _finish_run(info, rc):
     if site is None or rc is None:
         return
     try:
-        if info.get("ok") and info.get("key"):
-            note_key(_key_name(info["key"]), "last_worked")
-        note_behind(site, scan_site(site, load_manifest(site)))
+        rig = info.get("rig")
+        if getattr(rig, "served", False) and rig.api_key_source():
+            note_key(_key_name(rig.api_key_source()), "last_worked")
+        rows = scan_site(site, load_manifest(site))
+        note_behind(site, rows)
+        incomplete_copies(site, rows, write=True)
         note_run(site, {"finished": now_iso(), "exit": rc,
                         "note": info.get("note") or RUN_NOTES.get(rc, f"exit {rc}"),
                         "ok": info.get("ok", 0), "fail": info.get("fail", 0),
@@ -5403,10 +5484,15 @@ def _cmd_run(args, sites, box, info):
         prune_manifest(manifest, rows)
         if not repair:
             info.update(site=site, partial=bool(files or args.langs or args.limit))
-            note_behind(site, rows)
+            try:
+                note_behind(site, rows)
+            except OSError as e:
+                print(f"warning: could not record what is behind ({e})", file=sys.stderr)
     if args.limit:
         jobs = jobs[: args.limit]
-    cat_pending = 0 if repair else catalog_pending(site, langs, files, follow=follow)
+    retry_failed = bool(getattr(args, "retry_failed", False))
+    cat_pending = 0 if repair else catalog_pending(site, langs, files, follow=follow,
+                                                   retry_failed=retry_failed)
     # In scope, but not a job without --force --files: a hand edit the source
     # has moved past. It is NOT current, so it must be named rather than
     # reported as "all current" -- that wording is what hid 61 of them.
@@ -5480,7 +5566,8 @@ def _cmd_run(args, sites, box, info):
             print(f"  would {'repair' if state == REPAIR_STATE else 'translate'} "
                   f"[{state}] {rel_src} -> {sibling_path(rel_src, lang)}{note}")
         if not repair:
-            print_catalog_plan(site, langs, files, args.force, follow=follow)
+            print_catalog_plan(site, langs, files, args.force, follow=follow,
+                               retry_failed=retry_failed)
         return 0
 
     stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -5548,6 +5635,9 @@ def _cmd_run(args, sites, box, info):
             print(f"WARN [{state:>18}] {lang} {rel_src}: replacing a HAND-EDITED "
                   f"sibling — the hand edit is not carried over (the current "
                   f"file is backed up first)", file=sys.stderr)
+        attempt = {"open": not local}
+        if attempt["open"]:
+            note_attempt(site, rel_src, lang, 1)
         try:
             source_text = read_text(src_abs)
             if reuse:
@@ -5635,6 +5725,7 @@ def _cmd_run(args, sites, box, info):
                 write_atomic(out_abs, out_text)
             manifest.set(rel_src, lang, entry)
             clear_failure(site, rel_src, lang)
+            attempt["open"] = False
             with lock:
                 results["ok" if not (losses or fm_behind) else "attention"] += 1
                 if recovered_via:
@@ -5688,7 +5779,12 @@ def _cmd_run(args, sites, box, info):
                 results["fail"] += 1
             record_failure(site, rel_src, lang, e, glossary_fingerprint(
                 site, src_sha, lang) if glossary_failure(e) else None)
+            attempt["open"] = False
             print(f"FAIL [{state:>18}] {lang} {rel_src}: {e}", file=sys.stderr)
+        finally:
+            # not reached when the process is killed: that is the point
+            if attempt["open"]:
+                note_attempt(site, rel_src, lang, -1)
 
     # Pairs whose English changed only where the sibling can be kept (a date,
     # a non-translated field, a reordered section): no model call, so they
@@ -5749,14 +5845,15 @@ def _cmd_run(args, sites, box, info):
     if args.workers:
         workers = max(1, args.workers)
     print(f"workers: {workers}")
-    info["key"] = getattr(rig, "api_key_source", str)()
+    info["rig"] = rig
 
     def catalogs():
         if lease_state["stop"]:
             results["leased"] += cat_pending
             return
         cres = run_catalogs(site, rig, langs, files=files, force=args.force,
-                            workers=workers, gate=lease_gate, follow=follow)
+                            workers=workers, gate=lease_gate, follow=follow,
+                            retry_failed=retry_failed)
         print(f"catalogs: {cres['ok']} string(s) ok, {cres['fail']} failed (English "
               f"kept for those), {cres['leased']} deferred")
         results["fail"] += cres["fail"]
@@ -5956,6 +6053,22 @@ STATE_W = max(9, max(len(s) for s in STATE_ORDER)) if STATE_ORDER else 9
 NEXT_RUN = "the next run retries it"
 
 
+CUT_OFF_PERSON = 3      # after this many kills a person should run it by hand
+
+
+def site_busy(site):
+    """True while a writing command holds the site lock."""
+    try:
+        import fcntl
+        with open(os.path.join(STATE_DIR, f"{site.name}.lock")) as fh:
+            fcntl.flock(fh, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except (ImportError, FileNotFoundError):
+        return False
+    except OSError:
+        return True
+    return False
+
+
 def _pair_reason(site, manifest, fails, rel, lang, state, src_sha):
     """(code, why, next, command_kind, needs_person, held) for one pair."""
     entry = manifest.get(rel, lang) or {}
@@ -5990,6 +6103,16 @@ def _pair_reason(site, manifest, fails, rel, lang, state, src_sha):
             == glossary_fingerprint(site, src_sha, lang) and fail.get("glossary"):
         return ("check_failed_waits", "failed the glossary check: " + str(fail.get("why", "")),
                 "waits for a change of the English or the glossary", "force", True, False)
+    cut = int(fail.get("open", 0))
+    if cut and site_busy(site):
+        return ("in_progress", "being translated now", "nothing to do", None, False, False)
+    if cut >= CUT_OFF_PERSON:
+        return ("cut_off", f"was cut off {cut} times before it finished (the page takes "
+                "longer than a timer run allows); needs a person", "run it once by hand, "
+                "without a time limit", "run", True, False)
+    if cut:
+        return ("cut_off", f"was cut off {cut} time(s) before it finished", NEXT_RUN,
+                None, False, False)
     if n:
         return ("check_failed", f"failed the checks {n} time(s), last: {fail.get('why', '')}",
                 NEXT_RUN, None, False, False)
@@ -6007,18 +6130,62 @@ def _pair_reason(site, manifest, fails, rel, lang, state, src_sha):
 def _command(site, kind, path, langs):
     who = f"--site {site.name} --files {path} --langs {' '.join(langs)}"
     return {"force": f"transforge run --force {who}",
+            "run": f"transforge run {who}",
+            "retry": f"transforge run --retry-failed {who}",
             "repair": f"transforge repair {who}",
             "untracked": f"transforge accept {who}"}.get(kind)
 
 
-BOARD_KINDS = (
-    ("pending", "board_waiting", "board texts waiting to be translated", NEXT_RUN, False),
-    ("locked_stale", "board_locked", "board texts fixed by hand whose English has "
+CATALOG_KINDS = (
+    ("pending", "catalog_waiting", "catalog texts waiting to be translated", NEXT_RUN, False),
+    ("locked_stale", "catalog_locked", "catalog texts fixed by hand whose English has "
      "changed; the site shows English", "edit the text in the language file, or remove "
      "its `lock`", True),
-    ("failed", "board_failed", "board texts kept in English after failing the checks",
+    ("failed", "catalog_failed", "catalog texts kept in English after failing the checks",
      "retry them, or fix them by hand in the language file", True),
 )
+
+
+# The prose checks read every published copy. `run` and `report` keep the
+# findings by the two texts' hashes, so `status` and `pending` stay quick.
+PROSE_CHECKS_VERSION = 1
+
+
+def incomplete_copies(site, rows, write=False):
+    """{(rel_src, lang): findings} for copies current by their record."""
+    path = os.path.join(STATE_DIR, f"{site.name}-prose.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        known = data["copies"] if data["version"] == PROSE_CHECKS_VERSION else {}
+    except (OSError, ValueError, KeyError, TypeError):
+        known = {}
+    seen, out, english = {}, {}, {}
+    for (rel, lang), (state, src_sha) in sorted(rows.items()):
+        if state in BEHIND_PAIR_STATES:
+            continue
+        try:
+            text = read_text(os.path.join(site.root, sibling_path(rel, lang)))
+            key = manifest_key(rel, lang)
+            hashes = [src_sha, sha256_text(text)]
+            found = known.get(key)
+            if found and found[:2] == hashes:
+                soft = found[2]
+            else:
+                if rel not in english:
+                    english[rel] = split_frontmatter(
+                        read_text(os.path.join(site.root, rel)))[1]
+                soft = prose_problems(english[rel], split_frontmatter(text)[1])
+        except (OSError, UnicodeDecodeError):
+            continue
+        seen[key] = [*hashes, soft]
+        if soft:
+            out[(rel, lang)] = soft
+    if write and seen != known:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        write_atomic(path, json.dumps({"version": PROSE_CHECKS_VERSION, "copies": seen}),
+                     mode=0o600)
+    return out
 
 
 def pending_items(site):
@@ -6039,8 +6206,17 @@ def pending_items(site):
         g["strings"] += strings
         g["details"][lang] = why
 
+    incomplete = incomplete_copies(site, rows)
     for (rel, lang), (state, src_sha) in sorted(rows.items()):
         if state not in BEHIND_PAIR_STATES:
+            # current by its record, but is all of it there?
+            soft = incomplete.get((rel, lang))
+            if soft:
+                add((rel, "looks_incomplete", False), lang, now,
+                    "looks incomplete: " + "; ".join(soft), command_kind="force",
+                    kind="page", page=rel, code="looks_incomplete",
+                    next="read it; translate it again if something is missing (the "
+                    "copy is backed up and replaced)", needs_person=True, held=False)
             continue
         code, why, nxt, kind, person, held = _pair_reason(
             site, manifest, fails, rel, lang, state, src_sha)
@@ -6050,14 +6226,14 @@ def pending_items(site):
     for k, (spec, lang, st) in sorted(cats.items()):
         src = spec["source"]
         if st["error"]:
-            add((src, "board_unreadable"), lang, cat_since[k], st["error"],
-                kind="board_texts", page=src, code="board_unreadable",
+            add((src, "catalog_unreadable"), lang, cat_since[k], st["error"],
+                kind="catalog", page=src, code="catalog_unreadable",
                 next="fix the file", needs_person=True, held=False)
-        for field, code, why, nxt, person in BOARD_KINDS:
+        for field, code, why, nxt, person in CATALOG_KINDS:
             if st[field]:
                 add((src, code), lang, cat_since[k], why, strings=len(st[field]),
-                    command_kind="force" if field == "failed" else None,
-                    kind="board_texts", page=src, code=code, next=nxt,
+                    command_kind="retry" if field == "failed" else None,
+                    kind="catalog", page=src, code=code, next=nxt,
                     needs_person=person, held=False)
     items = []
     for g in groups.values():
@@ -6078,17 +6254,20 @@ def collect_pending(sites):
     for site in sites:
         items += pending_items(site)
         runs[site.name] = load_behind(site).get("last_run")
-    pages = {(i["site"], i["page"]) for i in items if i["kind"] == "page"}
-    behind = [i["days"] for i in items if i["code"] != "untracked"]
-    person = sum(1 for i in items if i["needs_person"])
+    waiting = [i for i in items if i["code"] != "looks_incomplete"]
+    pages = {(i["site"], i["page"]) for i in waiting if i["kind"] == "page"}
+    behind = [i["days"] for i in waiting if i["code"] != "untracked"]
+    person = sum(1 for i in waiting if i["needs_person"])
     return {
-        "up_to_date": not items,
+        "up_to_date": not waiting,
         "behind_days_max": max(behind, default=0),
         "needs_person": person,
         "counts": {"items": len(items), "pages": len(pages),
-                   "pairs": sum(len(i["langs"]) for i in items if i["kind"] == "page"),
+                   "pairs": sum(len(i["langs"]) for i in waiting if i["kind"] == "page"),
+                   "incomplete": sum(len(i["langs"]) for i in items
+                                     if i["code"] == "looks_incomplete"),
                    "languages": len({l for i in items for l in i["langs"]}),
-                   "board_texts": sum(i["strings"] for i in items),
+                   "catalog_texts": sum(i["strings"] for i in items),
                    "needs_person": person},
         "last_run": next(iter(runs.values())) if len(runs) == 1 else None,
         "last_runs": runs,
@@ -6127,16 +6306,18 @@ def summary_lines(data):
         what = []
         if c["pages"]:
             what.append(f"{c['pages']} page(s)")
-        if c["board_texts"]:
-            what.append(f"{c['board_texts']} board text(s)")
-        lines.append("Translations: NOT up to date: " + (" and ".join(what) or "board files")
+        if c["catalog_texts"]:
+            what.append(f"{c['catalog_texts']} catalog text(s)")
+        lines.append("Translations: NOT up to date: " + (" and ".join(what) or "catalog files")
                      + f" waiting, the oldest for {_days_words(data['behind_days_max'])}; "
                      + (f"{data['needs_person']} item(s) need a person."
                         if data["needs_person"] else "nothing needs a person."))
+    if c["incomplete"]:
+        lines[0] += f" {c['incomplete']} published copy(ies) look incomplete."
     for name, last in data["last_runs"].items():
         lines.append((f"[{name}] " if len(data["last_runs"]) > 1 else "")
                      + _last_run_words(last))
-    if not data["up_to_date"]:
+    if data["items"]:
         lines.append("What waits and why: transforge pending")
     return lines
 
@@ -6158,8 +6339,8 @@ def cmd_pending(args, sites):
         for i in group:
             langs = (f"all {total[i['site']]} languages" if i["all_languages"]
                      and total[i["site"]] > 1 else ", ".join(i["langs"]))
-            name = (f"board texts from {i['page']}: {i['strings']}" if i["kind"] ==
-                    "board_texts" else i["page"])
+            name = (f"catalog texts from {i['page']}: {i['strings']}" if i["kind"] ==
+                    "catalog" else i["page"])
             print(f"  {name} ({langs}), waiting {_days_words(i['days'])}")
             print(f"      why:  {i['reason'][:200]}")
             print(f"      next: {i['next']}")
@@ -6292,7 +6473,9 @@ def cmd_status(args, sites):
         site.glossary_notice()
         manifest = load_manifest(site)
         rows = scan_site(site, manifest)
-        prune_manifest(manifest, rows)
+        # in memory only: `status` holds no lock, and saving here could
+        # overwrite what a running job is recording
+        manifest.prune({f"{rel_src}|{lang}" for rel_src, lang in rows})
         counts = {}
         for (rel_src, lang), (state, _) in rows.items():
             counts.setdefault(lang, {s: 0 for s in STATE_ORDER})[state] += 1
@@ -6356,7 +6539,7 @@ def cmd_status(args, sites):
                 kept = sum(len(st["failed"]) for st in sts)
                 errs = [st["error"] for st in sts if st["error"]]
                 print(f"  {lang:6} pending {pend}" + (f", locked+stale {locked}" if locked else "")
-                      + (f", English kept {kept} (failed verification; --force --files retries)" if kept else "")
+                      + (f", English kept {kept} (failed verification; run --retry-failed retries)" if kept else "")
                       + (f", ERROR {'; '.join(errs)}" if errs else ""))
                 if pend or errs:
                     exit_code = 1
@@ -6593,9 +6776,15 @@ def cmd_verify(args, sites):
                 continue
             out_text = read_text(out_abs)
             problems = verify_structure(src, out_text, lang, site)
-            if problems:
+            # the prose checks refuse new model output; for a copy already
+            # there they are a warning, not a reason to hold a publish
+            soft = prose_problems(split_frontmatter(src)[1], split_frontmatter(out_text)[1])
+            hard = [p for p in problems if p not in soft]
+            if hard:
                 bad += 1
-                print(f"BAD {lang} {rel_src}: {'; '.join(problems)}")
+                print(f"BAD {lang} {rel_src}: {'; '.join(hard)}")
+            if soft:
+                print(f"WARN {lang} {rel_src}: looks incomplete: {'; '.join(soft)}")
     print(f"verify: {bad} problem file(s)" if bad else "verify: all structural checks pass")
     return 1 if bad else 0
 
@@ -6746,6 +6935,7 @@ def cmd_report(args, sites):
         # (since it was first seen behind, not since the last English edit).
         cats = catalog_behind(site, follow=site.follow_english)
         pair_since, cat_since = note_behind(site, rows, cats)
+        incomplete_copies(site, rows, write=True)
         ages = [age_days(pair_since[manifest_key(rel, lang)])
                 for (rel, lang), (st, _) in rows.items()
                 if st in ("MISSING", "STALE", "EDITED+STALE")]
@@ -6759,11 +6949,15 @@ def cmd_report(args, sites):
             hit = [(len(st[key]), age_days(cat_since[k]))
                    for k, (_, _, st) in cats.items() if st[key]]
             if hit and (key != "pending" or max(a for _, a in hit) >= 7):
-                lines.append(f"  - {sum(n for n, _ in hit)} board text(s) {what} "
+                lines.append(f"  - {sum(n for n, _ in hit)} catalog text(s) {what} "
                              f"(oldest {max(a for _, a in hit):.0f} days)")
         fails = load_failures(site)
         repeat = sorted(((v.get("n", 0), k, v) for k, v in fails.items()
-                         if isinstance(v, dict)), reverse=True)
+                         if isinstance(v, dict) and v.get("n")), reverse=True)
+        cut = sorted(k for k, v in fails.items() if isinstance(v, dict) and v.get("open"))
+        if cut:
+            lines.append(f"  - {len(cut)} pair(s) cut off before they finished (queued "
+                         "after fresh pages): " + ", ".join(cut[:8]))
         if repeat:
             lines.append(f"  - {len(repeat)} pair(s) failing verification "
                          "(retried each run, queued after fresh pages):")
@@ -6812,8 +7006,8 @@ def cmd_report(args, sites):
         lines.append(f"- {total_attention} pair(s) need attention (numbers): they are "
                      "counted as stale above; see the list.")
     if not total_todo and not total_protected and not total_unknown:
-        english = any("board text(s) " in ln for ln in lines)
-        lines.append("- Nothing for a run to translate; some board texts still wait "
+        english = any("catalog text(s) " in ln for ln in lines)
+        lines.append("- Nothing for a run to translate; some catalog texts still wait "
                      "(see above)." if english else
                      "- All translations current. Nothing to do.")
     elif not total_todo and not total_protected:
@@ -7032,6 +7226,9 @@ def main():
     p.add_argument("--force", action="store_true")
     p.add_argument("--follow-english", action="store_true", help=follow_help)
     p = sub.add_parser("run"); common(p, files=True)
+    p.add_argument("--retry-failed", action="store_true",
+                   help="also send catalog strings kept English after failing the "
+                        "checks once more (nothing else is redone)")
     p.add_argument("--follow-english", action="store_true", help=follow_help)
     p.add_argument("--force", action="store_true",
                    help="also (re)translate untracked/edited/current targets "

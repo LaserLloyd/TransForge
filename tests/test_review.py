@@ -465,6 +465,37 @@ class TestCmdReview(ReviewHarness):
         self.assertEqual(self.run_review(), 1)
         self.assertEqual(self.read(self.out_rel), before)
 
+    def test_the_corrected_copy_is_noted_before_it_is_written(self):
+        parts, _, _ = rv.extract_sections(JA_DOC, rv.REVIEW_DEFAULT_SECTIONS)
+        FakeClient.next_reply = json.dumps({**parts, "title": "ウィジェット改"},
+                                           ensure_ascii=False, default=str)
+        real = tf.write_atomic
+
+        def die_after(path, text, mode=0o644):
+            real(path, text, mode)
+            if path.endswith(".ja.md"):
+                raise KeyboardInterrupt
+        tf.write_atomic = die_after
+        self.addCleanup(setattr, tf, "write_atomic", real)
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_review()
+        self.assertEqual(tf.Manifest("t").recover(self.site), 1)
+
+    def test_a_refused_key_stops_the_review_at_once(self):
+        self.write(os.path.join("content", "y.md"), SRC_DOC)
+        self.write(os.path.join("content", "y.ja.md"), JA_DOC)
+        m = tf.Manifest("t")
+        m.set("content/y.md", "ja", dict(m.get(self.src_rel, "ja"), out="content/y.ja.md"))
+        m.save()
+
+        class Refused(FakeClient):
+            def chat(self, system, user):
+                self.calls += 1
+                raise tf.RigAuthError("review: the key was refused")
+        rv.ReviewClient = Refused
+        self.assertEqual(self.run_review(), 2)
+        self.assertEqual(FakeClient.instances[-1].calls, 1)
+
     def test_correction_that_drops_a_number_is_rejected(self):
         src = SRC_DOC.replace("Short and sharp.", "Scored 21.7 in 51 runs.")
         ja = JA_DOC.replace("短い。", "51回で21.7点。")

@@ -261,7 +261,7 @@ transforge keys [--site X] [--test] [--json]  each key by name and status (never
 transforge plan   [--site X] [--langs ..] [--files ..] [--force] [--follow-english]
 transforge run    [--site X] [--langs ..] [--files ..] [--force] [--dry-run]
                   [--workers N] [--no-warmup] [--limit N] [--follow-english]
-                  [--stop-after SECONDS]
+                  [--stop-after SECONDS] [--retry-failed]
 transforge single FILE --lang L [--out PATH] [--site X] [--no-warmup]
 transforge text   [TEXT] --to LANG [--from LANG] [--model ID] [--json]
                   [--site X] [--no-warmup]     plain text from TEXT or stdin
@@ -308,14 +308,22 @@ what happens next (the next run retries it, or the exact command to run), and th
 last run's result. Exit 0. Nothing is written.
 
 `--json` carries the same: `up_to_date`, `behind_days_max`, `needs_person` (a
-count), `counts` (`items`, `pages`, `pairs`, `languages`, `board_texts`,
-`needs_person`), `last_run` (with one site; `last_runs` per site), and `items`,
-each with `site`, `kind` (`page` or `board_texts`), `page`, `langs`,
+count), `counts` (`items`, `pages`, `pairs`, `languages`, `catalog_texts`,
+`needs_person`, `incomplete`), `last_run` (with one site; `last_runs` per site), and `items`,
+each with `site`, `kind` (`page` or `catalog`), `page`, `langs`,
 `all_languages`, `code`, `reason`, `details` (per language), `next`, `command`
 (or null), `needs_person`, `held`, `strings`, `since` and `days`. `code` is one of
 `new_page`, `english_changed`, `glossary_missing`, `number_retry`, `number_held`,
 `field_by_hand`, `check_failed`, `check_failed_waits`, `hand_edited`,
-`untracked`, `board_waiting`, `board_locked`, `board_failed`, `board_unreadable`.
+`untracked`, `catalog_waiting`, `catalog_locked`, `catalog_failed`,
+`catalog_unreadable`, `cut_off`, `in_progress`, `looks_incomplete`.
+
+`looks_incomplete` names a copy that is current by its record but where the prose
+checks find something missing; it does not count as waiting (`up_to_date`), and
+`verify` prints it as `WARN` without a non-zero exit. New model output with the
+same finding is still refused. The findings are kept in
+`<site>-prose.json` by the two texts' hashes (written by `run` and `report`), so
+`pending` and `status` stay quick.
 
 ### How long a copy has been behind
 
@@ -325,7 +333,10 @@ the entry goes when the copy matches again. `run` and `report` write it, never
 `--dry-run`. Without the file (first run after an upgrade) the ages start from the
 English files' modification times. `report` counts its "7+ days" from this
 record, and `run` translates the oldest first. A pair that failed in the last 20
-hours goes after all others, then takes its turn by age again. Catalog strings
+hours goes after all others, then takes its turn by age again. An attempt is
+noted before a page's first model call, so a page whose run was killed (a timer's
+hard limit) counts like a failed one and cannot block the rest; after three such
+kills `pending` asks for a run by hand without a time limit. Catalog strings
 come after the pages; when a run had to leave them, the next run does them first.
 
 ### A run that is killed
@@ -345,7 +356,10 @@ one authenticated GET per key that changes nothing. A value is never printed.
 Keys are looked up in the environment, then in the `env_files` listed in the
 config (plain `NAME=value` lines; the files are read, never run), then in
 `api_key`. A key the server refuses during `run` or `review` stops the command
-with exit 2 and a line naming it; no page is counted as failed for it.
+with exit 2 and a line naming it; no page is counted as failed for it. A 403
+stops the command only if a harmless read is refused too; otherwise it fails that
+one page. `run --retry-failed` sends the catalog strings kept English once more,
+and nothing else.
 
 ## Switching models
 
@@ -487,7 +501,8 @@ by it: `/projects/foo/` becomes `/ja/projects/foo/` only when
 The prose between the tags is judged too: a paragraph or list item left in
 English (quoted text, `<em>`/`<q>`, Markdown quotes and image prompts are
 exempt), an emptied one, one cut to under a seventh of its English, a stretch the
-model repeats four times in a row, and model commentary such as "Here is the
+model repeats (four times or more in one block, or more identical neighbouring
+blocks than the English has), and model commentary such as "Here is the
 translation:". Catalog strings are checked for the last two. Swapped link targets
 between two links are not reported: a translation may reorder links.
 

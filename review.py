@@ -234,7 +234,9 @@ class ReviewClient:
                 return ((choice["message"].get("content") or "").strip(),
                         choice.get("finish_reason"))
             except urllib.error.HTTPError as e:
-                if e.code in (401, 403):
+                if e.code == 401 or e.code == 403 and tfmod._probe(
+                        self.rc.base_url.rstrip("/") + "/models",
+                        self.rc.api_key())[0] == "refused":
                     e.close()
                     raise tfmod.RigAuthError(
                         f"review: the key in {self.rc.api_key_env} was refused (HTTP "
