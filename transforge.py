@@ -58,6 +58,7 @@ if sys.version_info < (3, 11):
 import argparse
 import atexit
 import concurrent.futures
+import contextlib
 import copy
 import datetime as _dt
 import hashlib
@@ -4588,6 +4589,149 @@ FOLLOW_STATE = "FOLLOW(EDITED+STALE)"
 REPAIR_STATE = "REPAIR"
 NO_BASELINE_HELD = "cannot follow the English section by section ({why}); stays as it is"
 
+# ------------------------------------------------------------ how long behind
+# How long a visitor has been reading an old or English page, per pair and per
+# catalog and language: the time it was FIRST seen behind, kept in a small
+# state file. The English file's own mtime cannot say that -- any later small
+# edit resets it, so a copy could be weeks behind without ever looking old.
+# An entry lasts until the copy matches its English again. The same file holds
+# the last run's result and whether that run left the catalogs for later.
+BEHIND_PAIR_STATES = ("MISSING", "STALE", "EDITED+STALE", "UNTRACKED")
+
+
+def _behind_path(site):
+    return os.path.join(STATE_DIR, f"{site.name}-behind.json")
+
+
+def load_behind(site):
+    """The state file, or an empty one when it is missing or damaged."""
+    try:
+        with open(_behind_path(site), encoding="utf-8") as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        d = None
+    d = d if isinstance(d, dict) else {}
+    for k in ("pairs", "catalogs"):
+        if not isinstance(d.get(k), dict):
+            d[k] = {}
+            d["seeded"] = False
+    return d
+
+
+@contextlib.contextmanager
+def _behind_lock(site):
+    """Short blocking lock around one read-change-write (`report` runs without
+    the site lock, possibly next to a `run`)."""
+    os.makedirs(STATE_DIR, exist_ok=True)
+    try:
+        import fcntl
+    except ImportError:
+        yield
+        return
+    with open(os.path.join(STATE_DIR, f"{site.name}-behind.lock"), "a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        yield
+
+
+def _save_behind(site, d):
+    write_atomic(_behind_path(site), json.dumps(d, indent=1, sort_keys=True), mode=0o600)
+
+
+def catalog_behind(site, follow=False):
+    """{"<out>|<lang>": (spec, lang, catalog_state)} for every catalog file a
+    visitor sees English or old text from: strings waiting for a run, hand-locked
+    ones whose English moved on, and ones kept English after failing the checks."""
+    out = {}
+    for spec in catalog_specs(site):
+        for lang in site.languages:
+            st = catalog_state(site, spec, lang, follow=follow)
+            if st["pending"] or st["locked_stale"] or st["failed"] or st["error"]:
+                out[f"{spec['out']}|{lang}"] = (spec, lang, st)
+    return out
+
+
+def _since_map(site, old, sources, seeded, now):
+    """{key: first seen behind} for the keys behind now (`sources`: key ->
+    English file). A key already recorded keeps its time. Without a readable
+    state file (first run of this install) the English file's mtime is the best
+    guess there is, so ages do not start at zero."""
+    out = {}
+    for key, src in sources.items():
+        t = old.get(key)
+        if not isinstance(t, (int, float)):
+            t = now
+            if not seeded:
+                try:
+                    t = min(now, os.path.getmtime(os.path.join(site.root, src)))
+                except OSError:
+                    pass
+        out[key] = t
+    return out
+
+
+def behind_since(site, rows, cats):
+    """-> (state, pairs, catalogs): what note_behind() would record. No write."""
+    d = load_behind(site)
+    seeded, now = bool(d.get("seeded")), time.time()
+    pairs = _since_map(site, d["pairs"], {
+        manifest_key(rel, lang): rel for (rel, lang), (st, _) in rows.items()
+        if st in BEHIND_PAIR_STATES}, seeded, now)
+    catalogs = _since_map(site, d["catalogs"], {
+        k: v[0]["source"] for k, v in cats.items()}, seeded, now)
+    if not cats and (site.catalogs or site.catalog_index) and not catalog_specs(site):
+        catalogs = d["catalogs"]      # the catalog list is unreadable: forget nothing
+    return d, pairs, catalogs
+
+
+def note_behind(site, rows, cats=None):
+    """Record what is behind now. -> (pairs, catalogs) as {key: since}."""
+    if cats is None:
+        cats = catalog_behind(site, follow=site.follow_english)
+    with _behind_lock(site):
+        d, pairs, catalogs = behind_since(site, rows, cats)
+        d.update(version=1, seeded=True, pairs=pairs, catalogs=catalogs)
+        _save_behind(site, d)
+    return pairs, catalogs
+
+
+def note_run(site, last_run, catalogs_deferred=None):
+    with _behind_lock(site):
+        d = load_behind(site)
+        d["last_run"] = last_run
+        if catalogs_deferred is not None:
+            d["catalogs_deferred"] = bool(catalogs_deferred)
+        _save_behind(site, d)
+
+
+def age_days(since, now=None):
+    return max(0.0, ((now or time.time()) - since) / 86400.0)
+
+
+# A pair that just failed waits behind all fresh ones; once its last try is
+# this old it takes its turn by age again, so it cannot starve for ever.
+FAILED_TURN_S = 20 * 3600
+
+
+def _job_order(fails, since):
+    now = _dt.datetime.now(_dt.timezone.utc)
+
+    def key(job):
+        k = manifest_key(job[0], job[1])
+        f = fails.get(k) or {}
+        n = int(f.get("n", 0))
+        if n:
+            try:
+                last = _dt.datetime.fromisoformat(str(f.get("last")).replace("Z", "+00:00"))
+                if last.tzinfo is None:
+                    last = last.replace(tzinfo=_dt.timezone.utc)
+                if (now - last).total_seconds() >= FAILED_TURN_S:
+                    n = 0
+            except (ValueError, TypeError):
+                pass
+        return (n, since.get(k, time.time()), job[0], job[1])
+    return key
+
+
 # ------------------------------------------------------------- attention
 # A page written with a number of its English still missing carries
 # `attention` in its manifest entry: {"numbers": [...], "parts": n,
@@ -4743,8 +4887,9 @@ def build_jobs(site, manifest, langs, files, force, follow=False, held=None):
             jobs.append((rel_src, lang, f"FORCE({state})", src_sha))
         elif state == "UNTRACKED" and force and not files:
             jobs.append((rel_src, lang, "FORCE(UNTRACKED)", src_sha))
-    # pairs that failed before go after the fresh ones (stable otherwise)
-    jobs.sort(key=lambda j: int((fails.get(manifest_key(j[0], j[1])) or {}).get("n", 0)))
+    # oldest first: a run cut by its time budget must not leave the same
+    # (late in the alphabet) pages waiting every night. Recent failures last.
+    jobs.sort(key=_job_order(fails, behind_since(site, rows, {})[1]))
     return jobs, rows
 
 
@@ -4938,15 +5083,45 @@ def cmd_repair(args, sites):
 def cmd_run(args, sites):
     """Run the site; whatever lease the run took on its pinned cards is
     released on every way out (normal end, error, Ctrl-C)."""
-    box = []
+    box, info = [], {}
+    rc = None
     try:
-        return _cmd_run(args, sites, box)
+        rc = _cmd_run(args, sites, box, info)
+        return rc
+    except RigAuthError:
+        rc = USAGE_ERROR
+        raise
+    except SystemExit as e:
+        rc = e.code if isinstance(e.code, int) else 1
+        raise
     finally:
         for r in box:
             r.release_lease()
+        _finish_run(info, rc)
 
 
-def _cmd_run(args, sites, box):
+RUN_NOTES = {0: "finished", 1: "some pages failed the checks", 2: "a key or the config was refused",
+             4: "the model server could not be reached", 5: "the model is not on the server",
+             6: "put off", 7: "a key is missing", 8: "the plan's usage window is used up"}
+
+
+def _finish_run(info, rc):
+    """After a real `run`: refresh the behind record and keep the run's result."""
+    site = info.get("site")
+    if site is None or rc is None:
+        return
+    try:
+        note_behind(site, scan_site(site, Manifest(site.name)))
+        note_run(site, {"finished": now_iso(), "exit": rc,
+                        "note": info.get("note") or RUN_NOTES.get(rc, f"exit {rc}"),
+                        "ok": info.get("ok", 0), "fail": info.get("fail", 0),
+                        "partial": info.get("partial", False)},
+                 info.get("catalogs_deferred"))
+    except (OSError, SystemExit) as e:
+        print(f"warning: could not record the run's result ({e})", file=sys.stderr)
+
+
+def _cmd_run(args, sites, box, info):
     site = pick_site(sites, args.site)
     site.glossary_notice()
     manifest = Manifest(site.name)
@@ -4972,6 +5147,9 @@ def _cmd_run(args, sites, box):
                                 follow=follow, held=held)
     if not args.dry_run:
         prune_manifest(manifest, rows)
+        if not repair:
+            info.update(site=site, partial=bool(files or args.langs or args.limit))
+            note_behind(site, rows)
     if args.limit:
         jobs = jobs[: args.limit]
     cat_pending = 0 if repair else catalog_pending(site, langs, files, follow=follow)
@@ -5265,6 +5443,7 @@ def _cmd_run(args, sites, box):
     for j in local_jobs:
         one(j, local=True)
     jobs = [j for j in jobs if j not in local_jobs]
+    info["ok"] = results["ok"]
     if local_jobs and not jobs and not cat_pending:
         manifest.save()
         print(f"done: {results['ok']} ok, {results['fail']} failed, 0 deferred "
@@ -5309,10 +5488,10 @@ def _cmd_run(args, sites, box):
         workers = max(1, args.workers)
     print(f"workers: {workers}")
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-        list(ex.map(one, jobs))
-    manifest.save()
-    if cat_pending and not lease_state["stop"]:
+    def catalogs():
+        if lease_state["stop"]:
+            results["leased"] += cat_pending
+            return
         cres = run_catalogs(site, rig, langs, files=files, force=args.force,
                             workers=workers, gate=lease_gate, follow=follow)
         print(f"catalogs: {cres['ok']} string(s) ok, {cres['fail']} failed (English "
@@ -5321,8 +5500,30 @@ def _cmd_run(args, sites, box):
         results["leased"] += cres["leased"]
         if cres.get("quota"):
             results["quota"] = results.get("quota", 0) + cres["quota"]
-    elif cat_pending:
-        results["leased"] += cat_pending
+        info["catalogs_deferred"] = bool(cres["leased"])
+
+    # Catalog strings normally come after the pages. When the last run had to
+    # leave them, they go first this once, or a busy stretch of page changes
+    # would keep the site's labels English for ever. They take one turn: if
+    # they are cut again in first place, the pages still go first next time.
+    first = bool(cat_pending and load_behind(site).get("catalogs_deferred"))
+    if first:
+        catalogs()
+        info["catalogs_deferred"] = False
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        list(ex.map(one, jobs))
+    manifest.save()
+    if cat_pending and not first:
+        if lease_state["stop"]:
+            info["catalogs_deferred"] = True
+        catalogs()
+    info.update(ok=results["ok"], fail=results["fail"])
+    if results["leased"]:
+        info["note"] = ("put off: time budget reached" if lease_state.get("budget") else
+                        "put off: the graphics card was busy (leased by "
+                        f"{lease_state.get('holder', '?')})")
+    elif results["changed"]:
+        info["note"] = "put off: a copy was edited while the run worked on it"
     dur = time.time() - t_start
     print(f"done: {results['ok']} ok"
           + (f" ({results['recovered']} self-recovered)" if results.get("recovered") else "")
@@ -5940,20 +6141,25 @@ def cmd_report(args, sites):
                          "English they follow, so they can never show as out of date "
                          "(record them: `transforge baseline --untracked-from "
                          "<snapshot of the site>`)")
-        # How long the visitor has been reading an older page than the English.
-        behind = [(rel, lang) for (rel, lang), (st, _) in rows.items()
-                  if st in ("MISSING", "STALE", "EDITED+STALE")]
-        ages = []
-        for rel, lang in behind:
-            try:
-                ages.append((time.time() - os.path.getmtime(
-                    os.path.join(site.root, rel))) / 86400.0)
-            except OSError:
-                pass
+        # How long the visitor has been reading an older page than the English
+        # (since it was first seen behind, not since the last English edit).
+        cats = catalog_behind(site, follow=site.follow_english)
+        pair_since, cat_since = note_behind(site, rows, cats)
+        ages = [age_days(pair_since[manifest_key(rel, lang)])
+                for (rel, lang), (st, _) in rows.items()
+                if st in ("MISSING", "STALE", "EDITED+STALE")]
         old = [a for a in ages if a >= 7]
         if old:
             lines.append(f"  - {len(old)} pair(s) behind an English change made "
                          f"7+ days ago (oldest {max(old):.0f} days)")
+        for what, key in (("waiting for a run", "pending"),
+                          ("hand-locked and out of date", "locked_stale"),
+                          ("kept English after failing the checks", "failed")):
+            hit = [(len(st[key]), age_days(cat_since[k]))
+                   for k, (_, _, st) in cats.items() if st[key]]
+            if hit and (key != "pending" or max(a for _, a in hit) >= 7):
+                lines.append(f"  - {sum(n for n, _ in hit)} board text(s) {what} "
+                             f"(oldest {max(a for _, a in hit):.0f} days)")
         fails = load_failures(site)
         repeat = sorted(((v.get("n", 0), k, v) for k, v in fails.items()
                          if isinstance(v, dict)), reverse=True)
@@ -6005,7 +6211,10 @@ def cmd_report(args, sites):
         lines.append(f"- {total_attention} pair(s) need attention (numbers): they are "
                      "counted as stale above; see the list.")
     if not total_todo and not total_protected and not total_unknown:
-        lines.append("- All translations current. Nothing to do.")
+        english = any("board text(s) " in ln for ln in lines)
+        lines.append("- Nothing for a run to translate; some board texts still wait "
+                     "(see above)." if english else
+                     "- All translations current. Nothing to do.")
     elif not total_todo and not total_protected:
         lines.append(f"- Nothing to translate, but {total_unknown} untracked pair(s) "
                      "have unknown status.")
