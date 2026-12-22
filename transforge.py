@@ -447,7 +447,7 @@ def parse_devices(site_name, raw):
 # Terms that are never translated (`keep`) or always translated one fixed way
 # per language (`translate`), kept in a TOML file the SITE owns:
 #
-#     keep = ["MakoBench", "NSFW+", "VRAM", "Q8_0", "llama.cpp"]
+#     keep = ["AcmeBench", "Acme+", "VRAM", "Q8_0", "llama.cpp"]
 #     [translate."cut-off answer"]
 #     de = "abgebrochene Antwort"
 #
@@ -2599,7 +2599,7 @@ def final_spans(spans):
 
 # The same protection for PLAIN text (frontmatter fields, catalog strings):
 # no HTML to keep intact, so the stand-in is a brace token the model leaves
-# alone, `{G0:MakoBench}` (the term stays visible); a comment is `{G1}`.
+# alone, `{G0:AcmeBench}` (the term stays visible); a comment is `{G1}`.
 GLOSS_TOKEN_RE = re.compile(r"\{G(\d+)(?::[^{}]*)?\}")
 
 
