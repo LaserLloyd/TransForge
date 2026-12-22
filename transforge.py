@@ -396,7 +396,7 @@ def read_text(path):
         return f.read()
 
 
-def write_atomic(path, text, mode=0o644):
+def write_atomic(path, text, mode=0o644, sync=True):
     """Atomic write with explicit world-readable mode (a 0600 file copied to a
     web server answers 403 -- never inherit a restrictive umask here)."""
     # its own temporary name, flushed to disk before the rename, and removed
@@ -405,8 +405,9 @@ def write_atomic(path, text, mode=0o644):
     try:
         with open(tmp, "w", encoding="utf-8") as f:
             f.write(text)
-            f.flush()
-            os.fsync(f.fileno())
+            if sync:          # against a power cut; not worth it for every string
+                f.flush()
+                os.fsync(f.fileno())
         os.chmod(tmp, mode)
         os.replace(tmp, path)
     except BaseException:
@@ -445,7 +446,7 @@ def write_state(path, data):
     except (OSError, ValueError):
         pass
     else:
-        write_atomic(path + ".prev", old, mode=0o600)
+        write_atomic(path + ".prev", old, mode=0o600, sync=False)
     write_atomic(path, json.dumps(data, indent=1, sort_keys=True), mode=0o600)
 
 
@@ -4628,7 +4629,7 @@ def read_catalog_out(path):
             and (isinstance(v.get("text"), str) or (v.get("failed") and isinstance(v.get("src"), str)))}
 
 
-def write_catalog_out(site, spec, lang, order, entries):
+def write_catalog_out(site, spec, lang, order, entries, sync=True):
     path = os.path.join(site.root, catalog_out_rel(spec, lang))
     os.makedirs(os.path.dirname(path) or site.root, exist_ok=True)
     strings = {p: entries[p] for p in order if p in entries}
@@ -4638,7 +4639,7 @@ def write_catalog_out(site, spec, lang, order, entries):
             "# replaces it; `transforge status` reports it when the English moves on).\n")
     body = yaml.safe_dump({"source": spec["source"], "lang": lang, "strings": strings},
                           allow_unicode=True, sort_keys=False, width=100000)
-    write_atomic(path, head + body)
+    write_atomic(path, head + body, sync=sync)
 
 
 def catalog_state(site, spec, lang, force=False, follow=False, retry_failed=False):
@@ -4956,7 +4957,8 @@ def run_catalogs(site, rig, langs, files=None, force=False, workers=1,
                                             **gl_field(site, text, lang, False)}
                     if prev.get("hand_prev"):
                         book["entries"][ptr]["hand_prev"] = prev["hand_prev"]
-                write_catalog_out(site, spec, lang, book["order"], book["entries"])
+                write_catalog_out(site, spec, lang, book["order"], book["entries"],
+                                  sync=False)
             print(f"FAIL [   CATALOG] {lang} {spec['source']} {ptr}: {e} (English kept)", file=sys.stderr)
             return
         except Exception as e:
@@ -4975,7 +4977,7 @@ def run_catalogs(site, rig, langs, files=None, force=False, workers=1,
                 # copy a person wrote, so it travels with the string
                 new["hand_prev"] = prev["hand_prev"]
             book["entries"][ptr] = new
-            write_catalog_out(site, spec, lang, book["order"], book["entries"])
+            write_catalog_out(site, spec, lang, book["order"], book["entries"], sync=False)
             res["ok"] += 1
         print(f"OK   [   CATALOG] {lang} {spec['source']} {ptr}")
 
