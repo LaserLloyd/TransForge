@@ -95,15 +95,25 @@ class ReviewConfig:
         for k, v in merged.items():
             setattr(self, k, v)
 
+    env_files = ()                # the site's `env_files`, set by the caller
+
     def api_key(self):
-        return os.environ.get(self.api_key_env, "")
+        return self.resolve_key()[0]
+
+    def resolve_key(self):
+        """(value, where it came from), from the environment or `env_files`."""
+        v = os.environ.get(self.api_key_env, "").strip()
+        if v:
+            return v, f"env {self.api_key_env}"
+        v, path = tfmod.env_file_value(self.env_files, self.api_key_env)
+        return v, (f"{self.api_key_env} in {path}" if v else "")
 
 
-def load_review_config(site_name):
+def load_review_config(site_name, path=None):
     """[review] merged under [sites.<name>.review]; missing tables = defaults."""
     merged = dict(REVIEW_DEFAULTS)
     try:
-        with open(tfmod.CONFIG_PATH, "rb") as f:
+        with open(path or tfmod.CONFIG_PATH, "rb") as f:
             cfg = tomllib.load(f)
     except OSError:
         cfg = {}
@@ -224,6 +234,12 @@ class ReviewClient:
                 return ((choice["message"].get("content") or "").strip(),
                         choice.get("finish_reason"))
             except urllib.error.HTTPError as e:
+                if e.code in (401, 403):
+                    e.close()
+                    raise tfmod.RigAuthError(
+                        f"review: the key in {self.rc.api_key_env} was refused (HTTP "
+                        f"{e.code} from {self.url}): set a valid one in the environment "
+                        "or a file in `env_files`; check with `transforge keys --test`")
                 last = f"HTTP {e.code}: {e.read()[:300]!r}"
                 if e.code in (429, 500, 502, 503, 504) and attempt < 2:
                     time.sleep(5 * (attempt + 1))
@@ -385,6 +401,7 @@ def edited_overlap(site, rc, out_rel, cur_text):
 def cmd_review(args, sites):
     site = tfmod.pick_site(sites, args.site)
     rc = load_review_config(site.name)
+    rc.env_files = site.env_files
     if not rc.enabled:
         print("review disabled ([review].enabled = false) — nothing to do")
         return 0
@@ -394,7 +411,8 @@ def cmd_review(args, sites):
         return 2
     if not rc.api_key():
         print(f"review: API key env var {rc.api_key_env} is not set "
-              f"(export it, or point [review].api_key_env at one that is)",
+              f"(export it, add it to a file in `env_files`, or point "
+              f"[review].api_key_env at one that is; {tfmod.CONFIG_PATH})",
               file=sys.stderr)
         return EXIT_NO_KEY
 
@@ -500,6 +518,9 @@ def cmd_review(args, sites):
                 reply = json.loads(strip_fences(raw))
                 if not isinstance(reply, dict):
                     raise ValueError("reply is not a JSON object")
+            except tfmod.RigAuthError as e:
+                print(str(e), file=sys.stderr)    # every later page would fail the same
+                return 2
             except (RuntimeError, ValueError, json.JSONDecodeError) as e:
                 print(f"WARN {lang} {rel_src}: review reply unusable, "
                       f"keeping original ({e})", file=sys.stderr)

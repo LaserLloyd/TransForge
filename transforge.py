@@ -222,6 +222,43 @@ def _warn_no_lease_list(endpoint):
               "proceeding without benchmark protection", file=sys.stderr)
 
 
+def env_file_value(paths, name):
+    """(value, path) of NAME in the first env file that sets it. The files are
+    read as plain `NAME=value` lines (`export ` and quotes allowed), never run."""
+    for path in paths or []:
+        try:
+            with open(os.path.expanduser(path), encoding="utf-8") as f:
+                for line in f:
+                    k, sep, v = line.strip().partition("=")
+                    if not sep or k.removeprefix("export ").strip() != name:
+                        continue
+                    v = v.strip()
+                    if len(v) > 1 and v[0] == v[-1] and v[0] in "'\"":
+                        v = v[1:-1]
+                    if v:
+                        return v, path
+        except (OSError, UnicodeDecodeError):
+            continue
+    return "", ""
+
+
+def key_where(names):
+    """Where a key is set, for every message about a missing or refused one."""
+    return (f"set {names[0]} in the environment (a timer needs it in its own), or in "
+            f"a file listed in `env_files`, or `api_key_env` in {CONFIG_PATH}; "
+            "check with `transforge keys --test`")
+
+
+def key_problem(site):
+    """One line naming the key a refused request used and where to set it."""
+    rig = Rig(site)
+    src = rig.api_key_source()
+    names = rig.api_key_names() or ["`api_key`"]
+    said = (f"the key from {src} was refused" if src else
+            f"no key was sent (looked for {', '.join(names)})")
+    return f"{said}: {key_where(names)}"
+
+
 class RigAuthError(RuntimeError):
     """StudioForge answered 401/403 to a request whose answer we must have.
 
@@ -231,10 +268,12 @@ class RigAuthError(RuntimeError):
     exit code 2 (a credentials/config problem the operator must fix)."""
 
 
-def http_refusal_message(e):
+def http_refusal_message(e, site=None):
     """One line for a reachable-but-refused StudioForge (never contains the key)."""
     msg = f"rig returned HTTP {e.code} {e.reason} for {e.url}"
-    if e.code in (401, 403):
+    if e.code in (401, 403) and site is not None:
+        msg += " -- " + key_problem(site)
+    elif e.code in (401, 403):
         msg += (f" -- StudioForge requires credentials: set ${API_KEY_ENV} "
                 "(or `api_key_env` / `api_key` in the config)")
     return msg
@@ -275,6 +314,7 @@ DEFAULTS = {
     "extra_params": {},             # merged verbatim into the completion payload
     "api_key": "",                  # StudioForge bearer key (prefer the env var)
     "api_key_env": "",              # name of an env var holding the key
+    "env_files": [],                # NAME=value files read for keys not in the environment
     "backend": "studioforge",       # or "openai": generic cloud OpenAI-compatible API
     "openai_fallback_model": "",    # openai backend only; "" = no model fallback
     # --- self-recovery from a glossary-bleed verification failure -----------
@@ -644,6 +684,8 @@ class SiteConfig:
                   "fallback_prompt_template", "api_key", "api_key_env", "backend",
                   "openai_fallback_model"):
             setattr(self, k, merged[k])
+        ef = merged.get("env_files") or []
+        self.env_files = [ef] if isinstance(ef, str) else [str(x) for x in ef]
         # device_options: the placement options in order; devices: every card
         # any of them names (sorted), None when unpinned
         self.device_options = parse_devices(name, merged.get("devices"))
@@ -1055,16 +1097,24 @@ class Rig:
         "config", or "" when unset). Never the key itself."""
         return self._resolve_key()[1]
 
-    def _resolve_key(self):
+    def api_key_names(self):
+        """The environment variable names tried for this site, in order."""
         # The rig's env keys are never offered to a cloud endpoint.
-        names = [n for n in (getattr(self.site, "api_key_env", ""),
-                             API_KEY_ENV, API_KEY_ENV_FALLBACK) if n] \
-            if not self.site.openai else [self.site.api_key_env]
-        names = [n for n in names if n]
+        names = [getattr(self.site, "api_key_env", "")]
+        if not self.site.openai:
+            names += [API_KEY_ENV, API_KEY_ENV_FALLBACK]
+        return [n for n in names if n]
+
+    def _resolve_key(self):
+        names = self.api_key_names()
         for n in names:
             v = os.environ.get(n, "").strip()
             if v:
                 return v, f"env {n}"
+        for n in names:
+            v, path = env_file_value(getattr(self.site, "env_files", None), n)
+            if v:
+                return v, f"{n} in {path}"
         v = str(getattr(self.site, "api_key", "") or "").strip()
         return (v, "config") if v else ("", "")
 
@@ -1357,6 +1407,9 @@ class Rig:
                         "exhausted (5-hour/weekly limit). Not retrying; run again "
                         "after the window resets.")
                 code, retry, lease, body = sf_error(e)
+                if e.code in (401, 403):
+                    raise RigAuthError(f"HTTP {e.code} from {self.base}: "
+                                       + key_problem(self.site))
                 last_err = f"HTTP {e.code} [{code or '-'}]: {body[:300]!r}"
                 if code == "gpu_leased":
                     # Somebody's lease covers the card: not a retry, a hand-off
@@ -2128,7 +2181,7 @@ class Translator:
                             self.translate_chunk(restore_code_spans(part, spans),
                                                  lang, _depth + 1, True)
                             for part in parts)
-                    except RigLeased:
+                    except (RigLeased, RigAuthError):
                         raise
                     except RuntimeError:
                         joined = None     # a part would not come back faithful
@@ -2276,7 +2329,7 @@ class Translator:
             n0 = len(self.number_losses)
             try:
                 text = self.translate_chunk(a, lang, 0, True)
-            except RigLeased:
+            except (RigLeased, RigAuthError):
                 raise
             except RuntimeError:
                 text = None               # the item would not come back faithful
@@ -4520,6 +4573,15 @@ def run_catalogs(site, rig, langs, files=None, force=False, workers=1,
             return
         try:
             out = translate_string(site, rig, text, lang)
+        except RigAuthError as e:
+            with lock:
+                first = not stop["v"]
+                stop["v"] = True
+                res["leased"] += 1
+                res["auth"] = True
+            if first:
+                print(f"STOP [   CATALOG] {lang} {spec['source']}: {e}", file=sys.stderr)
+            return
         except RigLeased:
             with lock:
                 stop["v"] = True
@@ -5188,6 +5250,8 @@ def _finish_run(info, rc):
     if site is None or rc is None:
         return
     try:
+        if info.get("ok") and info.get("key"):
+            note_key(_key_name(info["key"]), "last_worked")
         note_behind(site, scan_site(site, load_manifest(site)))
         note_run(site, {"finished": now_iso(), "exit": rc,
                         "note": info.get("note") or RUN_NOTES.get(rc, f"exit {rc}"),
@@ -5489,6 +5553,13 @@ def _cmd_run(args, sites, box, info):
                 lease_state["stop"] = True
                 lease_state["holder"] = "plan quota (HTTP 402)"
             print(f"STOP [{state:>18}] {lang} {rel_src}: {e}", file=sys.stderr)
+        except RigAuthError as e:
+            with lock:
+                first = not lease_state.get("auth")
+                lease_state.update(stop=True, auth=True, holder="a refused key")
+                results["leased"] += 1
+            if first:
+                print(f"STOP [{state:>18}] {lang} {rel_src}: {e}", file=sys.stderr)
         except RigLeased as e:
             # A mid-run lease refusal is the lease gate firing late: defer the
             # page (not a failure), stop starting new ones, exit 6.
@@ -5551,7 +5622,7 @@ def _cmd_run(args, sites, box, info):
             workers = warmup(site, rig)
     except urllib.error.HTTPError as e:
         # reachable, but the server refused: not an unreachable-rig condition
-        print(http_refusal_message(e), file=sys.stderr)
+        print(http_refusal_message(e, site), file=sys.stderr)
         return http_refusal_exit_code(e)
     except (urllib.error.URLError, OSError) as e:
         print(f"rig unreachable: {e}", file=sys.stderr)
@@ -5565,6 +5636,7 @@ def _cmd_run(args, sites, box, info):
     if args.workers:
         workers = max(1, args.workers)
     print(f"workers: {workers}")
+    info["key"] = getattr(rig, "api_key_source", str)()
 
     def catalogs():
         if lease_state["stop"]:
@@ -5576,6 +5648,8 @@ def _cmd_run(args, sites, box, info):
               f"kept for those), {cres['leased']} deferred")
         results["fail"] += cres["fail"]
         results["leased"] += cres["leased"]
+        if cres.get("auth"):
+            lease_state["auth"] = True
         if cres.get("quota"):
             results["quota"] = results.get("quota", 0) + cres["quota"]
         info["catalogs_deferred"] = bool(cres["leased"])
@@ -5596,7 +5670,7 @@ def _cmd_run(args, sites, box, info):
             info["catalogs_deferred"] = True
         catalogs()
     info.update(ok=results["ok"], fail=results["fail"])
-    if results["leased"]:
+    if results["leased"] and not lease_state.get("auth"):
         info["note"] = ("put off: time budget reached" if lease_state.get("budget") else
                         "put off: the graphics card was busy (leased by "
                         f"{lease_state.get('holder', '?')})")
@@ -5981,6 +6055,121 @@ def cmd_pending(args, sites):
     return 0
 
 
+# ------------------------------------------------------------ keys
+# Every credential the tool uses, by name: where it comes from, whether it is
+# there, and (--test) whether the service accepts it. A value is never shown.
+def _key_name(source):
+    """The key's name from api_key_source() ("env X", "X in <file>", "config")."""
+    return source.removeprefix("env ").split(" in ")[0]
+
+
+def _keys_seen_path():
+    return os.path.join(STATE_DIR, "keys-seen.json")
+
+
+def load_keys_seen():
+    try:
+        with open(_keys_seen_path(), encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def note_key(name, what):
+    d = load_keys_seen()
+    d.setdefault(name, {})[what] = now_iso()
+    with contextlib.suppress(OSError):
+        os.makedirs(STATE_DIR, exist_ok=True)
+        write_atomic(_keys_seen_path(), json.dumps(d, indent=1, sort_keys=True), mode=0o600)
+
+
+def _probe(url, value):
+    """(status, detail) of one authenticated GET that changes nothing."""
+    headers = {"Authorization": "Bearer " + value} if value else {}
+    try:
+        with _urlopen(urllib.request.Request(url, headers=headers), timeout=15) as r:
+            r.read(1)
+        return "accepted", ""
+    except urllib.error.HTTPError as e:
+        e.close()
+        if e.code in (401, 403):
+            return "refused", f"HTTP {e.code}"
+        if e.code == 402:
+            return "accepted", "the plan's usage window is used up"
+        return "untested", f"the service answered HTTP {e.code}"
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        return "untested", f"the service could not be reached ({e.__class__.__name__})"
+
+
+def site_keys(site, test=False):
+    here = os.path.dirname(os.path.realpath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import review as _review
+    rig = Rig(site)
+    found = [("translation" + (" (cloud API)" if site.openai else " (model server)"),
+              rig.api_key_names(), rig.api_key(), rig.api_key_source(),
+              site.endpoint.rstrip("/") + ("/v1/models" if site.openai else "/api/leases"))]
+    rc = _review.load_review_config(site.name, CONFIG_PATH)
+    if rc.enabled:
+        rc.env_files = site.env_files
+        value, source = rc.resolve_key()
+        found.append(("review (second pass)", [rc.api_key_env], value, source,
+                      rc.base_url.rstrip("/") + "/models"))
+    seen = load_keys_seen()
+    out = []
+    for used_for, names, value, source, url in found:
+        name = _key_name(source) if source else (names[0] if names else "api_key")
+        row = {"site": site.name, "used_for": used_for, "name": name,
+               "also_accepted": [n for n in names if n != name],
+               "source": source or None, "status": "present" if value else "missing",
+               "detail": "", "where_to_set": key_where(names or [name]),
+               "last_worked": (seen.get(name) or {}).get("last_worked")}
+        if test:
+            status, detail = _probe(url, value)
+            if value:
+                row["status"] = status if status != "untested" else "present"
+                row["detail"] = detail
+                if status == "accepted":
+                    note_key(name, "last_worked")
+                    row["last_worked"] = now_iso()
+                elif status == "refused":
+                    note_key(name, "last_refused")
+                else:
+                    row["detail"] = "not tested: " + detail
+            elif status == "accepted":
+                row["detail"] = "the server answered without one"
+            elif status == "refused":
+                row["detail"] = "the server requires one"
+        out.append(row)
+    return out
+
+
+def cmd_keys(args, sites):
+    """List the keys the tool uses, by name and status. Values are never shown.
+    Exit 1 when one is missing or refused."""
+    targets = [pick_site(sites, args.site)] if args.site else list(sites.values())
+    rows = [r for site in targets for r in site_keys(site, args.test)]
+    if args.json:
+        print(json.dumps({"keys": rows}, indent=1))
+    else:
+        for r in rows:
+            print(f"[{r['site']}] {r['used_for']}: {r['name']}: {r['status'].upper()}"
+                  + (f" ({r['detail']})" if r["detail"] else ""))
+            print(f"    read from: {r['source'] or 'nowhere yet'}"
+                  + (f"; also accepted: {', '.join(r['also_accepted'])}"
+                     if r["also_accepted"] else "")
+                  + (f"; last worked {r['last_worked'][:10]}" if r["last_worked"] else ""))
+            print(f"    to set or replace it: {r['where_to_set']}")
+        if not args.test:
+            print("presence only; `transforge keys --test` asks each service whether "
+                  "it accepts the key")
+    bad = [r for r in rows if r["status"] == "refused"
+           or r["status"] == "missing" and r["detail"] != "the server answered without one"]
+    return 1 if bad else 0
+
+
 def cmd_status(args, sites):
     targets = sites.values() if args.all or not args.site else [pick_site(sites, args.site)]
     exit_code = 0
@@ -6343,7 +6532,7 @@ def cmd_text(args, sites):
             warmup(site, rig, quiet=True)
     except urllib.error.HTTPError as e:
         # reachable, but the server refused: not an unreachable-rig condition
-        print(http_refusal_message(e), file=sys.stderr)
+        print(http_refusal_message(e, site), file=sys.stderr)
         return http_refusal_exit_code(e)
     except (urllib.error.URLError, OSError) as e:
         print(f"rig unreachable: {e}", file=sys.stderr)
@@ -6721,6 +6910,11 @@ def main():
     p = sub.add_parser("pending", help="what is waiting, why, and what happens next")
     common(p, langs=False)
     p.add_argument("--json", action="store_true")
+    p = sub.add_parser("keys", help="the keys in use, by name and status (never a value)")
+    common(p, langs=False)
+    p.add_argument("--test", action="store_true",
+                   help="ask each service whether it accepts the key (one harmless GET)")
+    p.add_argument("--json", action="store_true")
     p = sub.add_parser("plan"); common(p, files=True)
     p.add_argument("--force", action="store_true")
     p.add_argument("--follow-english", action="store_true", help=follow_help)
@@ -6819,7 +7013,8 @@ def main():
     if args.cmd in ("init", "doctor"):      # must work before a valid config exists
         sys.exit({"init": cmd_init, "doctor": cmd_doctor}[args.cmd](args))
     _, sites = load_config()
-    fn = {"status": cmd_status, "pending": cmd_pending, "plan": cmd_plan, "run": cmd_run,
+    fn = {"status": cmd_status, "pending": cmd_pending, "keys": cmd_keys,
+          "plan": cmd_plan, "run": cmd_run,
           "single": cmd_single, "text": cmd_text, "accept": cmd_accept,
           "verify": cmd_verify, "warmup": cmd_warmup, "models": cmd_models,
           "baseline": cmd_baseline, "repair": cmd_repair,
