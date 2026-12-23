@@ -21,6 +21,11 @@ Commands:
                                            and what happens next (exit 0)
   keys     [--site X] [--test] [--json]    each key by name and status, never its value
                                            (exit 1: one is missing or refused)
+  restore  [--site X] [--files ..] [--langs ..] [--stamp S] [--list] [--dry-run]
+                                           put back a copy that a run replaced; the
+                                           restored copy counts as hand-edited
+  hold     ["reason"] [--clear]            record why nothing is being translated
+                                           (shown by pending and status)
   plan     [--site X] [--langs ..]         list the jobs run would execute
   run      [--site X] [--langs ..] [--files ..] [--force] [--dry-run]
            [--workers N] [--no-warmup] [--limit N]
@@ -33,8 +38,11 @@ Commands:
                                            pages that lost a number of the English
   baseline [--from DIR..] [--untracked-from DIR] [--dry-run]
                                            record what each sibling was made from
-  accept   [--site X] [--files ..|--all]   record existing siblings as current
+  accept   [--site X] [--files ..|--all]   record existing siblings as current; a
+           [--release]                     hand-edited copy stays protected unless
+                                           --release hands it back to the tool
   verify   [--site X]                      re-run structural checks on outputs
+                                           (exit 1 only for a BAD line)
   warmup   [--site X]                      ensure the model is loaded well
   models                                   list rig models (loaded state)
   report   [--append FILE]                 one-shot text report (cron-friendly)
@@ -47,13 +55,19 @@ Auth:   StudioForge API key -> `Authorization: Bearer` on every request:
         The old X-MCP-Pin credential was removed in 0.3.0.
 
 Exit codes: 0 ok · 1 translation/verify failures, or a page written with a
-            number still missing (not marked current) · 2 usage/config (also:
-            the server refused credentials / the lease list with 401/403) ·
-            4 rig unreachable · 5 model missing on rig · 6 deferred, nothing is
-            wrong (the GPU is leased, another transforge command holds the
-            site, or a sibling changed during the run): run again later ·
+            number still missing (not marked current), or a full or read-only
+            disk · 2 usage/config (also: the server refused credentials / the
+            lease list with 401/403, or a content folder is missing) ·
+            4 rig unreachable or not answering · 5 model missing on rig ·
+            6 deferred, nothing is wrong (the GPU is leased, another transforge
+            command holds the site, or a sibling changed during the run): run
+            again later · 7 `review`: API key variable not set ·
             8 cloud plan exhausted (HTTP 402 on `backend = "openai"`; no retry,
             wait for the plan window to reset)
+
+Away:   `[defaults.away]` or `[sites.<name>.away]` with `enabled = true` sends
+        work to an OpenAI-compatible service when the server cannot be used and
+        something has waited `after_hours`. Off by default.
 
 Backends: `backend = "studioforge"` (default; leases, warmup, priority) or
         `backend = "openai"` (any OpenAI-compatible cloud API, e.g. MiniMax:
@@ -392,7 +406,10 @@ def sha256_text(text):
 
 
 def read_text(path):
-    with open(path, encoding="utf-8") as f:
+    """A file's text. Bytes that are not UTF-8 (a file cut inside a character)
+    become U+FFFD instead of ending the whole run; `half_written` stops such an
+    English page from being translated."""
+    with open(path, encoding="utf-8", errors="replace") as f:
         return f.read()
 
 
@@ -427,7 +444,7 @@ def read_state(path):
             if candidate == path:
                 return None
             continue
-        except (OSError, ValueError):
+        except ValueError:          # damaged; "cannot be read" is another matter
             continue
         if isinstance(data, dict):
             if candidate != path:
@@ -759,6 +776,9 @@ class SiteConfig:
                   "openai_fallback_model"):
             setattr(self, k, merged[k])
         self.away = dict(merged.get("away") or {})
+        if not isinstance(self.away.get("enabled", False), bool):
+            die(f"site {name}: [away] enabled must be true or false (without quotes), "
+                f"not {self.away['enabled']!r}")
         ef = merged.get("env_files") or []
         self.env_files = [ef] if isinstance(ef, str) else [str(x) for x in ef]
         # device_options: the placement options in order; devices: every card
@@ -887,7 +907,10 @@ class Manifest:
         self.lock = threading.Lock()
         self.migrated = 0
         if os.path.isfile(self.path):
-            data = read_state(self.path)
+            try:
+                data = read_state(self.path)
+            except OSError as e:
+                die(f"cannot read the manifest {self.path}: {e.strerror or e}", 1)
             if data is None:
                 die(f"manifest is corrupt and there is no previous good copy: {self.path}\n"
                     f"delete it and re-run `transforge accept --site {site_name} "
@@ -4209,14 +4232,20 @@ def away_cost(away, chars):
     return text + f", about {chars / 4 * 2 * float(price) / 1e6:.2f} USD"
 
 
-def waiting_hours(site):
+def waiting_hours(site, jobs, langs=(), files=None, cat_pending=0):
+    """How long the oldest thing THIS run would translate has waited. What waits
+    for a person (a protected or untracked copy) is no reason to use a cloud."""
     d = load_behind(site)
-    since = [t for m in (d["pairs"], d["catalogs"]) for t in m.values()
-             if isinstance(t, (int, float))]
+    since = [d["pairs"].get(manifest_key(j[0], j[1])) for j in jobs]
+    if cat_pending:
+        since += [d["catalogs"].get(f"{spec['out']}|{lang}")
+                  for spec in catalog_specs(site) if _catalog_selected(spec, files)
+                  for lang in langs if catalog_state(site, spec, lang)["pending"]]
+    since = [t for t in since if isinstance(t, (int, float))]
     return (time.time() - min(since)) / 3600 if since else 0.0
 
 
-def away_variant(site):
+def away_variant(site, jobs, langs=(), files=None, cat_pending=0):
     """The site pointed at the fallback service, or None (off, not configured
     properly, or nothing has waited long enough)."""
     away = site.away
@@ -4230,7 +4259,7 @@ def away_variant(site):
     if need:
         print("the [away] fallback is missing: " + ", ".join(need), file=sys.stderr)
         return None
-    hours = waiting_hours(site)
+    hours = waiting_hours(site, jobs, langs, files, cat_pending)
     after = float(away.get("after_hours", AWAY_AFTER_HOURS))
     if hours < after:
         print(f"the fallback starts once something has waited {after:.0f} h "
@@ -4660,6 +4689,12 @@ def catalog_state(site, spec, lang, force=False, follow=False, retry_failed=Fals
     strings = select_strings(doc, spec["select"], spec["skip_if"])
     out_abs = os.path.join(site.root, catalog_out_rel(spec, lang))
     have = read_catalog_out(out_abs)
+    if not strings and have:
+        # emptied or caught half-saved: writing this out would wipe every text
+        return {"state": "ERROR", "error": f"{spec['source']}: no text found in it, but the "
+                f"language file has {len(have)}; left alone (if that is meant, delete the "
+                "language file)", "total": 0, "pending": [], "keep": {}, "locked_stale": [],
+                "failed": [], "order": [], "dirty": False}
     pending, keep, locked_stale, failed = [], {}, [], []
     for ptr, text in strings:
         e = have.get(ptr)
@@ -4885,6 +4920,11 @@ def run_catalogs(site, rig, langs, files=None, force=False, workers=1,
                 print(f"WARN [   CATALOG] {lang} {spec['source']} {ptr}: locked by hand "
                       "but the English changed (edit it, or remove `lock`)", file=sys.stderr)
             have = st.get("have") or {}
+            for ptr in sorted(set(have) - set(st["order"])):
+                if have[ptr].get("lock"):
+                    print(f"WARN [   CATALOG] {lang} {spec['source']} {ptr}: the English text "
+                          "is gone, so its hand-locked text goes too (`transforge restore` "
+                          "has the file as it was)", file=sys.stderr)
             # a string waiting to be sent keeps what the file has for it until
             # there is something better: a cut run must not drop a hand text
             kept = {**{ptr: have[ptr] for ptr, _ in st["pending"] if ptr in have},
@@ -4899,8 +4939,10 @@ def run_catalogs(site, rig, langs, files=None, force=False, workers=1,
                 write_catalog_out(site, spec, lang, book["order"], book["entries"])
             for ptr, text in st["pending"]:
                 tasks.append((book, ptr, text))
+    quiet = recent_silent(site)      # no answer last time: after the others
+    tasks.sort(key=lambda t: silent_key(t[0]["spec"]["source"], t[1], t[0]["lang"]) in quiet)
     stop = {"v": False}
-    silent = {"n": 0}
+    silent = {"keys": [], "ptrs": set()}
 
     def one(task):
         book, ptr, text = task
@@ -4938,8 +4980,9 @@ def run_catalogs(site, rig, langs, files=None, force=False, workers=1,
         except ServerDown as e:
             with lock:
                 res["fail"] += 1
-                silent["n"] += 1
-                if silent["n"] >= 3:
+                silent["ptrs"].add((spec["source"], ptr))
+                silent["keys"].append(silent_key(spec["source"], ptr, lang))
+                if len(silent["ptrs"]) >= 3:
                     stop["v"] = True
                     res["down"] = str(e)
             print(f"WAIT [   CATALOG] {lang} {spec['source']} {ptr}: no usable answer "
@@ -4967,7 +5010,7 @@ def run_catalogs(site, rig, langs, files=None, force=False, workers=1,
             print(f"FAIL [   CATALOG] {lang} {spec['source']} {ptr}: {e}", file=sys.stderr)
             return
         with lock:
-            silent["n"] = 0
+            silent["ptrs"].clear()
             prev = book["entries"].get(ptr) or book["have"].get(ptr) or {}
             new = {"src": string_sha(text), "text": out}
             if prev.get("lock") and isinstance(prev.get("text"), str):
@@ -4989,6 +5032,7 @@ def run_catalogs(site, rig, langs, files=None, force=False, workers=1,
         if book["entries"] or os.path.isfile(
                 os.path.join(site.root, catalog_out_rel(book["spec"], book["lang"]))):
             write_catalog_out(site, book["spec"], book["lang"], book["order"], book["entries"])
+    res["silent"] = silent["keys"]
     return res
 
 
@@ -5001,13 +5045,21 @@ def same_page(a, b):
     return ba.strip() == bb.strip() and _fm_dict(fa) == _fm_dict(fb)
 
 
-def backup_existing(site, out_abs, stamp):
+ENTRY_SUFFIX = ".entry.json"     # beside a backed-up page: its manifest record
+
+
+def backup_existing(site, out_abs, stamp, entry=None):
+    """Copy a file about to be replaced into the backups. `entry` is its record
+    (which English it was made from), so `restore` can put both back."""
     if not os.path.isfile(out_abs):
         return
     rel = os.path.relpath(out_abs, site.root)
     dst = os.path.join(STATE_DIR, "backups", site.name, stamp, rel)
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     shutil.copy2(out_abs, dst)
+    if entry:
+        write_atomic(dst + ENTRY_SUFFIX, json.dumps(entry, sort_keys=True), mode=0o600,
+                     sync=False)
 
 
 # Job labels that mean "this run is replacing a hand edit". Named once so the
@@ -5029,7 +5081,10 @@ _FAIL_LOCK = threading.Lock()
 
 
 def load_failures(site):
-    return read_state(_failures_path(site)) or {}
+    try:
+        return read_state(_failures_path(site)) or {}
+    except OSError:
+        return {}
 
 
 def _save_failures(site, d):
@@ -5060,7 +5115,7 @@ def clear_failure(site, rel_src, lang):
             _save_failures(site, d)
 
 
-def note_attempt(site, rel_src, lang, delta):
+def note_attempt(site, rel_src, lang, delta, src_sha=None):
     """+1 before a pair's first model call, -1 when the attempt ends without a
     result (deferred, leased). A result clears or replaces the count; only a
     process killed mid-page leaves it, so the pair is then queued like a
@@ -5074,6 +5129,10 @@ def note_attempt(site, rel_src, lang, delta):
                 if delta < 0:
                     return
                 e = {"n": 0, "first": now_iso()}
+            if src_sha and e.get("src") not in (None, src_sha):
+                e["open"] = 0                # another text: earlier kills say nothing
+            if src_sha:
+                e["src"] = src_sha
             e["open"] = max(0, int(e.get("open", 0)) + delta)
             if delta > 0:
                 e["last"] = now_iso()
@@ -5085,6 +5144,55 @@ def note_attempt(site, rel_src, lang, delta):
             _save_failures(site, d)
     except OSError as err:
         print(f"warning: could not note an attempt ({err})", file=sys.stderr)
+
+
+def _hours_ago(stamp):
+    """Hours since an ISO time, or None when it cannot be read or lies ahead."""
+    try:
+        t = _dt.datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if t.tzinfo is None:
+        t = t.replace(tzinfo=_dt.timezone.utc)
+    h = (_dt.datetime.now(_dt.timezone.utc) - t).total_seconds() / 3600
+    return h if h >= -1 else None
+
+
+def cut_off_waits(fail, src_sha):
+    """True while a timer run should leave a pair alone: killed CUT_OFF_PERSON
+    times with this same English, the last time less than FAILED_TURN_S ago. So
+    it still gets one try a day, and at once when its English changes."""
+    if int(fail.get("open", 0)) < CUT_OFF_PERSON or fail.get("src") not in (None, src_sha):
+        return False
+    h = _hours_ago(fail.get("last"))
+    return h is not None and h * 3600 < FAILED_TURN_S
+
+
+# What the server gave no answer for when a run ended for that reason. It is
+# not counted as a failure, but it goes after everything else for a while: one
+# page that makes the server drop the connection must not be first again in
+# every run and stop it before the others get a turn.
+def silent_key(source, part, lang):
+    return f"{source}#{part}|{lang}" if part else manifest_key(source, lang)
+
+
+def recent_silent(site):
+    return {k for k, t in (load_behind(site).get("silent") or {}).items()
+            if isinstance(t, (int, float)) and 0 <= time.time() - t < FAILED_TURN_S}
+
+
+def note_silent(site, keys):
+    if not keys:
+        return
+    try:
+        with _behind_lock(site):
+            d = load_behind(site)
+            old = d.get("silent") or {}
+            d["silent"] = {**{k: old[k] for k in recent_silent(site) if k in old},
+                           **{k: time.time() for k in keys}}
+            _save_behind(site, d)
+    except OSError as e:
+        print(f"warning: could not note what got no answer ({e})", file=sys.stderr)
 
 
 def can_follow(site, manifest, rel_src, lang):
@@ -5118,7 +5226,10 @@ def _behind_path(site):
 
 def load_behind(site):
     """The state file, or an empty one when it is missing or damaged."""
-    d = read_state(_behind_path(site)) or {}
+    try:
+        d = read_state(_behind_path(site)) or {}
+    except OSError:
+        d = {}
     for k in ("pairs", "catalogs"):
         if not isinstance(d.get(k), dict):
             d[k] = {}
@@ -5244,7 +5355,7 @@ def age_days(since, now=None):
 FAILED_TURN_S = 20 * 3600
 
 
-def _job_order(fails, since):
+def _job_order(fails, since, silent=()):
     now = _dt.datetime.now(_dt.timezone.utc)
 
     def key(job):
@@ -5264,7 +5375,7 @@ def _job_order(fails, since):
         # a page that was killed again and again stays last: it would otherwise
         # take the first place of every night
         stuck = int(f.get("open", 0)) >= CUT_OFF_PERSON
-        return (stuck, n, since.get(k, time.time()), job[0], job[1])
+        return (stuck, k in silent, n, since.get(k, time.time()), job[0], job[1])
     return key
 
 
@@ -5378,10 +5489,15 @@ def _attention_hold(entry, src_sha):
     return None
 
 
+HALF_WRITTEN_WHY = "the English file is empty or half-written; left alone"
+CUT_OFF_WHY = ("was cut off again and again; run it by hand, without --stop-after "
+               "(--files names it). Timer runs try it once a day")
+
+
 def half_written(text):
     """An English page that is empty or whose frontmatter is not closed: an
     editor or a build caught in the middle. Translating it would wipe copies."""
-    if not text.strip():
+    if not text.strip() or text.rstrip().endswith("\ufffd"):
         return True
     return text.startswith("---") and re.search(r"\n---[ \t]*(\r?\n|$)", text[3:]) is None
 
@@ -5404,8 +5520,7 @@ def build_jobs(site, manifest, langs, files, force, follow=False, held=None):
                 broken[rel_src] = half_written(read_text(os.path.join(site.root, rel_src)))
             if broken[rel_src]:
                 if held is not None:
-                    held.append((rel_src, lang, "the English file is empty or "
-                                 "half-written; left alone"))
+                    held.append((rel_src, lang, HALF_WRITTEN_WHY))
                 continue
         hold = None if (force and files) else _attention_hold(
             manifest.get(rel_src, lang), src_sha)
@@ -5442,7 +5557,8 @@ def build_jobs(site, manifest, langs, files, force, follow=False, held=None):
             jobs.append((rel_src, lang, "FORCE(UNTRACKED)", src_sha))
     # oldest first: a run cut by its time budget must not leave the same
     # (late in the alphabet) pages waiting every night. Recent failures last.
-    jobs.sort(key=_job_order(fails, behind_since(site, rows, {})[1]))
+    jobs.sort(key=_job_order(fails, behind_since(site, rows, {})[1],
+                             recent_silent(site)))
     return jobs, rows
 
 
@@ -5688,7 +5804,9 @@ def _finish_run(info, rc):
         rows = scan_site(site, load_manifest(site))
         note_behind(site, rows)
         incomplete_copies(site, rows, write=True)
-        if info.get("ok") or rc == 0:      # a clean finish: nothing holds it any more
+        # work was done or found done: nothing holds it any more. (Writing a date
+        # needs no model, so on its own it does not mean the card is back.)
+        if rc == 0 or (info.get("ok") and getattr(rig, "served", False)):
             set_hold(site, None)
         note_run(site, {"finished": now_iso(), "exit": rc,
                         "note": info.get("note") or RUN_NOTES.get(rc, f"exit {rc}"),
@@ -5697,6 +5815,22 @@ def _finish_run(info, rc):
                  info.get("catalogs_deferred"))
     except (Exception, SystemExit) as e:      # never hide the run's own outcome
         print(f"warning: could not record the run's result ({e})", file=sys.stderr)
+
+
+def sweep_temporaries(site):
+    """Remove what a killed write left behind (`<file>.<pid>.<thread>.tmp`, over
+    an hour old). Called with the site lock held."""
+    dirs = {os.path.join(site.root, d) for d in site.content_dirs} | {STATE_DIR}
+    with contextlib.suppress(Exception):      # tidying never stops a run
+        dirs |= {os.path.dirname(os.path.join(site.root, catalog_out_rel(c, "xx")))
+                 for c in catalog_specs(site)}
+    for d in dirs:
+        with contextlib.suppress(OSError):
+            for name in os.listdir(d):
+                path = os.path.join(d, name)
+                if re.search(r"\.\d+\.\d+\.tmp$", name) \
+                        and time.time() - os.path.getmtime(path) > 3600:
+                    os.remove(path)
 
 
 def _cmd_run(args, sites, box, info):
@@ -5712,8 +5846,15 @@ def _cmd_run(args, sites, box, info):
     gone = [d for d in site.content_dirs if not os.path.isdir(os.path.join(site.root, d))
             and any(k.startswith(site_rel(d) + "/") for k in manifest.entries)]
     if gone:
-        die(f"content folder missing under {site.root}: {', '.join(gone)} (a moved or "
-            "half-built site); nothing was changed")
+        said = (f"content folder missing under {site.root}: {', '.join(gone)} (a moved or "
+                "half-built site); nothing was changed. If it was deleted on purpose, take "
+                "it out of content_dirs in the config")
+        if not args.dry_run:
+            note_run(site, {"finished": now_iso(), "exit": USAGE_ERROR, "ok": 0, "fail": 0,
+                            "note": "stopped: " + said, "partial": False})
+        die(said)
+    if not args.dry_run:
+        sweep_temporaries(site)
     files = resolve_files(site, args.files)
     follow = bool(getattr(args, "follow_english", False) or site.follow_english)
     repair = bool(getattr(args, "repair", False))
@@ -5742,11 +5883,10 @@ def _cmd_run(args, sites, box, info):
         # a timer run: a page that was killed again and again would only be
         # killed once more at the end of every run
         fails = load_failures(site)
-        stuck = [j for j in jobs if int((fails.get(manifest_key(j[0], j[1])) or {})
-                                        .get("open", 0)) >= CUT_OFF_PERSON]
+        stuck = [j for j in jobs
+                 if cut_off_waits(fails.get(manifest_key(j[0], j[1])) or {}, j[3])]
         jobs = [j for j in jobs if j not in stuck]
-        held += [(j[0], j[1], "was cut off again and again; run it by hand, without "
-                  "--stop-after (--files names it)") for j in stuck]
+        held += [(j[0], j[1], CUT_OFF_WHY) for j in stuck]
     if args.limit:
         jobs = jobs[: args.limit]
     retry_failed = bool(getattr(args, "retry_failed", False))
@@ -5767,6 +5907,12 @@ def _cmd_run(args, sites, box, info):
         # exited 2 on a --files spec that named no source page, so "all current"
         # can no longer be printed over an empty selection.
         scope = (", ".join(files) if files else f"site {site.name}")
+        waiting = sum(1 for h in held if h[2] in (HALF_WRITTEN_WHY, CUT_OFF_WHY))
+        if waiting:
+            print(f"nothing translated: {waiting} pair(s) are waiting (the HELD lines above "
+                  "say why)")
+            info["note"] = f"put off: {waiting} pair(s) wait, see `transforge pending`"
+            return 6
         if repair:
             print(f"nothing to repair — no pair in scope is missing a number ({scope}, "
                   + ", ".join(langs) + ")"
@@ -5836,6 +5982,7 @@ def _cmd_run(args, sites, box, info):
     t_start = time.monotonic()            # a clock step never cuts or stretches a run
     lease_state = {"checked": time.monotonic(), "stop": False}
     unanswered = []                       # pairs since the last answer from the server
+    put_off = []                          # other languages of those pages, not tried
     primary_cfg = site.cfg_hash()
     stop_after = float(getattr(args, "stop_after", None) or 0)
 
@@ -5899,11 +6046,27 @@ def _cmd_run(args, sites, box, info):
             print(f"WARN [{state:>18}] {lang} {rel_src}: replacing a HAND-EDITED "
                   f"sibling — the hand edit is not carried over (the current "
                   f"file is backed up first)", file=sys.stderr)
+        with lock:
+            again = not local and any(u[0] == rel_src for u in unanswered)
+            if again:
+                results["leased"] += 1
+                put_off.append((rel_src, lang))
+        if again:
+            print(f"SKIP [{state:>18}] {lang} {rel_src}: the server gave no answer for this "
+                  "page a moment ago; left for the next run", file=sys.stderr)
+            return
         attempt = {"open": not local}
         if attempt["open"]:
-            note_attempt(site, rel_src, lang, 1)
+            note_attempt(site, rel_src, lang, 1, src_sha)
         try:
             source_text = read_text(src_abs)
+            if sha256_text(source_text) != src_sha:
+                # edited since this run planned what to keep: the plan is void
+                with lock:
+                    results["changed"] += 1
+                print(f"SKIP [{state:>18}] {lang} {rel_src}: the English changed after this "
+                      "run started (the next run takes the new text)", file=sys.stderr)
+                return
             if reuse:
                 print(f"REUSE[{state:>18}] {lang} {rel_src}: "
                       f"{len(reuse['sections'])} of {reuse['total']} section(s) and "
@@ -5919,14 +6082,13 @@ def _cmd_run(args, sites, box, info):
                 reuse=reuse, info=info, own=owns.get((rel_src, lang)))
             losses = info.get("numbers") or []
             fm_behind = info.get("fm_behind") or {}
-            if sha256_text(read_text(src_abs)) != sha256_text(source_text):
+            if sha256_text(read_text(src_abs)) != src_sha:
                 with lock:
                     results["changed"] += 1
                 print(f"SKIP [{state:>18}] {lang} {rel_src}: the English changed while "
                       "this run was working on it (the next run takes the new text)",
                       file=sys.stderr)
                 return
-            src_sha = sha256_text(source_text)
             try:
                 cur_text = read_text(out_abs)
                 cur_sha = sha256_text(cur_text)
@@ -5992,7 +6154,7 @@ def _cmd_run(args, sites, box, info):
                     entry["attention"]["frontmatter"] = fm_behind
             if not unchanged:
                 with lock:
-                    backup_existing(site, out_abs, stamp)
+                    backup_existing(site, out_abs, stamp, prev)
                 manifest.intend(rel_src, lang, entry)
                 write_atomic(out_abs, out_text)
             manifest.set(rel_src, lang, entry)
@@ -6000,6 +6162,7 @@ def _cmd_run(args, sites, box, info):
             attempt["open"] = False
             with lock:        # the server answers: what failed before was the page
                 late, unanswered[:] = list(unanswered), []
+                results["fail"] += len(late)
             for args_ in late:
                 record_failure(site, *args_)
             with lock:
@@ -6044,7 +6207,8 @@ def _cmd_run(args, sites, box, info):
             with lock:
                 unanswered.append((rel_src, lang, str(e)))
                 results["unanswered"] = results.get("unanswered", 0) + 1
-                if len(unanswered) >= 3 and not lease_state.get("down"):
+                # three different pages: one page alone can upset a healthy server
+                if len({u[0] for u in unanswered}) >= 3 and not lease_state.get("down"):
                     lease_state.update(stop=True, down=str(e), holder="a silent server")
                     print(f"STOP the model server stopped answering ({e}); nothing is "
                           "counted against the pages and the next run tries again",
@@ -6100,6 +6264,9 @@ def _cmd_run(args, sites, box, info):
         one(j, local=True)
     jobs = [j for j in jobs if j not in local_jobs]
     info["ok"] = results["ok"]
+    if lease_state.get("disk"):
+        info["note"] = "stopped: " + lease_state["disk"]
+        return 1
     if local_jobs and not jobs and not cat_pending:
         manifest.save()
         print(f"done: {results['ok']} ok, {results['fail']} failed, 0 deferred "
@@ -6150,7 +6317,7 @@ def _cmd_run(args, sites, box, info):
         box.append(rig)       # only a pinned run can hold a lease
     workers, code = connect()
     if code is not None:
-        away = away_variant(site) if code in (4, SITE_BUSY) else None
+        away = away_variant(site, jobs, langs, files, cat_pending) if code in (4, SITE_BUSY) else None
         if away is None:
             return code
         rig.release_lease()
@@ -6188,6 +6355,7 @@ def _cmd_run(args, sites, box, info):
             lease_state["auth"] = True
         if cres.get("quota"):
             results["quota"] = results.get("quota", 0) + cres["quota"]
+        results["silent"] = cres.get("silent", [])
         if cres.get("down") and not lease_state.get("down"):
             lease_state.update(stop=True, down=cres["down"], holder="a silent server")
             print(f"STOP the model server stopped answering ({cres['down']}); the next "
@@ -6220,8 +6388,10 @@ def _cmd_run(args, sites, box, info):
             info["catalogs_deferred"] = True
         catalogs()
     info.update(ok=results["ok"], fail=results["fail"])
+    no_answer = lease_state.get("down") or (put_off and not lease_state.get("holder"))
     if results["leased"] and not lease_state.get("auth"):
         info["note"] = ("put off: time budget reached" if lease_state.get("budget") else
+                        "put off: the model server gave no answer" if no_answer else
                         "put off: the graphics card was busy (leased by "
                         f"{lease_state.get('holder', '?')})")
     elif results["changed"]:
@@ -6235,19 +6405,13 @@ def _cmd_run(args, sites, box, info):
           + (f"{results['changed']} left alone (changed during the run), "
              if results["changed"] else "")
           + f"{results['leased']} deferred"
-          + ((" (time budget)" if lease_state.get("budget") else " (rig leased)")
+          + ((" (time budget)" if lease_state.get("budget") else
+              " (no answer from the server)" if no_answer else " (rig leased)")
              if results["leased"] else "")
           + f" in {dur:.0f}s ({workers} workers)")
     if lease_state.get("disk"):
         info["note"] = "stopped: " + lease_state["disk"]
         return 1
-    if unanswered and not lease_state.get("down") and results["ok"]:
-        for args_ in unanswered:          # others were answered: these are page failures
-            record_failure(site, *args_)
-        results["fail"] += len(unanswered)
-    elif unanswered or lease_state.get("down"):
-        info["note"] = "stopped: the model server did not answer"
-        return 4
     if lease_state.get("auth"):
         # the lease list became unreadable mid-run (key revoked/rotated): a
         # credentials problem (2), not a lease to wait out (6), or a scheduler
@@ -6255,6 +6419,15 @@ def _cmd_run(args, sites, box, info):
         return USAGE_ERROR
     if results.get("quota"):
         return QUOTA_EXHAUSTED
+    if unanswered and not lease_state.get("down") and results["ok"]:
+        for args_ in unanswered:          # others were answered: these are page failures
+            record_failure(site, *args_)
+        results["fail"] += len(unanswered)
+    elif unanswered or lease_state.get("down"):
+        info["note"] = "stopped: the model server did not answer"
+        note_silent(site, [manifest_key(u[0], u[1]) for u in unanswered]
+                    + [manifest_key(*x) for x in put_off] + results.get("silent", []))
+        return 4
     if results["fail"] or results["attention"]:
         return 1
     return 6 if (results["leased"] or results["changed"]) else 0
@@ -6455,6 +6628,10 @@ def _pair_reason(site, manifest, fails, rel, lang, state, src_sha):
                     "fix the page by hand, or try the repair again", "repair", True, True)
         return ("number_retry", why, f"the next run tries again (try {tries} of "
                 f"{ATTENTION_MAX_TRIES})", None, False, False)
+    if half_written(read_text(os.path.join(site.root, rel))):
+        return ("english_unfinished", "the English page is empty or only half saved, so "
+                "nothing is translated from it", "finish or restore the English page",
+                None, True, False)
     if state == "EDITED+STALE":
         if not (site.follow_english and can_follow(site, manifest, rel, lang)[0] is not None):
             return ("hand_edited", "edited by hand and the English has changed since; a "
@@ -6722,6 +6899,10 @@ def summary_lines(data):
                         if data["needs_person"] else "nothing needs a person."))
     if c["incomplete"]:
         lines[0] += f" {c['incomplete']} published copy(ies) look incomplete."
+    gone = {(i["site"], i["page"]) for i in data["items"] if i["code"] == "orphan"}
+    if gone:
+        lines[0] += (f" {len(gone)} deleted or renamed page(s) still have copies on the "
+                     "site: a person should remove them.")
     for name, last in data["last_runs"].items():
         lines.append((f"[{name}] " if len(data["last_runs"]) > 1 else "")
                      + _last_run_words(last))
@@ -6755,6 +6936,8 @@ def backup_index(site):
         for stamp in sorted(os.listdir(top), reverse=True):
             for root, _, names in os.walk(os.path.join(top, stamp)):
                 for name in names:
+                    if name.endswith((ENTRY_SUFFIX, ".tmp")):
+                        continue
                     rel = os.path.relpath(os.path.join(root, name), os.path.join(top, stamp))
                     out.setdefault(site_rel(rel), []).append(stamp)
     return out
@@ -6762,17 +6945,22 @@ def backup_index(site):
 
 def cmd_restore(args, sites):
     """Put back a copy that a run replaced. The current file is backed up
-    first, and the restored one counts as hand-edited, so it stays."""
+    first. The restored one counts as hand-edited, and it goes back together with
+    the record of the English it was made from: when that English has changed
+    since, the copy is behind again and says so."""
     site = pick_site(sites, args.site)
     langs = args.langs or site.languages
     index = backup_index(site)
     files = resolve_files(site, args.files)
-    wanted = []
+    wanted, page_of = [], {}
     if files:
         specs = {c["source"]: c for c in catalog_specs(site)}
         for f in files:
-            wanted += [catalog_out_rel(specs[f], lang) if f in specs
-                       else sibling_path(f, lang) for lang in langs]
+            for lang in langs:
+                rel = catalog_out_rel(specs[f], lang) if f in specs else sibling_path(f, lang)
+                wanted.append(rel)
+                if f not in specs:
+                    page_of[rel] = (f, lang)
     if args.list or not files:
         shown = [r for r in (wanted or sorted(index)) if r in index]
         for rel in shown:
@@ -6783,7 +6971,8 @@ def cmd_restore(args, sites):
         elif not args.list:
             print("name what to put back with --files PAGE --langs L [--stamp S]")
         return 0
-    stamp_now = _dt.datetime.now().strftime("%Y%m%d-%H%M%S") + "-restore"
+    # (to the microsecond: a second restore must not replace the first one's backup)
+    stamp_now = _dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f") + "-restore"
     manifest = load_manifest(site, writer=not args.dry_run)
     n = missing = 0
     for rel in wanted:
@@ -6800,16 +6989,38 @@ def cmd_restore(args, sites):
         if args.dry_run:
             continue
         text = read_text(src)
-        backup_existing(site, dst, stamp_now)
+        page = page_of.get(rel)
+        now_entry = manifest.get(*page) if page else None
+        backup_existing(site, dst, stamp_now, now_entry)
+        if page:
+            old = read_state(src + ENTRY_SUFFIX)
+            if old is None and now_entry:
+                # a backup from before the record was kept: nobody knows which
+                # English it follows, so it must not pass for current
+                old = {k: v for k, v in now_entry.items() if k not in (
+                    "src_sections", "src_blocks", "src_fields", "src_fm", "attention")}
+                old["src_sha"] = ""
+            if old is not None:
+                old = {**old, "hand": True, "out": rel}
+                manifest.intend(*page, old)
         write_atomic(dst, text)
-        for key, entry in list(manifest.entries.items()):
-            if entry.get("out") == rel:
-                manifest.entries[key] = {**entry, "hand": True}
+        if page and old is not None:
+            manifest.set(*page, old)
+            if classify(site, manifest, *page)[0] == "EDITED+STALE":
+                f, lang = page
+                print(f"  {lang} {f}: this copy was made from an older English, or from one "
+                      "that is not known, so it counts as behind. "
+                      + ("The next run updates the parts whose English changed. "
+                         if site.follow_english and can_follow(site, manifest, f, lang)[0]
+                         is not None else "Runs leave it alone. ")
+                      + "If it is right for the English as it is now: transforge accept "
+                      f"--site {site.name} --files {f} --langs {lang}")
         n += 1
     if n:
         manifest.save()
     if not args.dry_run:
-        print(f"{n} file(s) restored; what they replaced is in backups/{site.name}/{stamp_now}")
+        print(f"{n} file(s) restored" + (
+            f"; what they replaced is in backups/{site.name}/{stamp_now}" if n else ""))
     return 1 if missing else 0
 
 
@@ -7344,7 +7555,20 @@ def cmd_verify(args, sites):
             if state in ("STALE", "EDITED+STALE"):
                 # made from an older English: comparing the two says nothing,
                 # except for what no copy may ever carry
-                hard = [p for p in hard if p.startswith("active content")]
+                hard = [p for p in hard
+                        if p.startswith(("active content", "the word NSFW"))]
+                s_body = split_frontmatter(src)[1]
+                o_body = split_frontmatter(out_text)[1]
+                hard += [f"{name}: {a} -> {b}" for name, pat in (
+                    ("active content: <script> not in the English", r"<script\b"),
+                    ("active content: <form> not in the English", r"<form\b"),
+                    ("active content: <meta> not in the English", r"<meta\b"),
+                    ("active content: <base> not in the English", r"<base\b"))
+                    for a, b in [(len(re.findall(pat, s_body, re.I)),
+                                  len(re.findall(pat, o_body, re.I)))] if b > a]
+                if len(o_body.strip()) * 10 < len(s_body.strip()):
+                    hard.append(f"nearly empty: {len(s_body.strip())} characters of "
+                                f"English, {len(o_body.strip())} in the copy")
                 soft = []
                 if not hard:
                     behind.setdefault(rel_src, []).append(lang)
@@ -7807,12 +8031,16 @@ def main():
     p = sub.add_parser("restore", help="put back a copy that a run replaced")
     common(p, files=True)
     p.add_argument("--stamp", help="which backup (default: the newest)")
-    p.add_argument("--list", action="store_true")
-    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--list", action="store_true",
+                   help="list the backups and change nothing (also the default "
+                        "without --files)")
+    p.add_argument("--dry-run", action="store_true",
+                   help="say what would be restored and change nothing")
     p = sub.add_parser("hold", help="say why nothing is being translated (--clear)")
     common(p, langs=False)
-    p.add_argument("reason", nargs="*")
-    p.add_argument("--clear", action="store_true")
+    p.add_argument("reason", nargs="*",
+                   help="why runs are being skipped; omitted: show the current hold")
+    p.add_argument("--clear", action="store_true", help="end the hold")
     p = sub.add_parser("plan"); common(p, files=True)
     p.add_argument("--force", action="store_true")
     p.add_argument("--follow-english", action="store_true", help=follow_help)
