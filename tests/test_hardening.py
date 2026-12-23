@@ -91,6 +91,18 @@ class TestModelServer(_Served):
         self.assertEqual(out.count("WAIT ["), 3, out)
         self.assertIn("stopped answering", out)
 
+    def test_board_texts_stop_too_and_the_run_says_unreachable(self):
+        os.remove(self.src_abs)
+        write(os.path.join(self.root, "d.yaml"),
+              "".join(f"k{i}:\n  title: Text {i}\n" for i in range(6)))
+        self.site = self.cloud(catalogs=[{"source": "d.yaml", "out": "i18n/d.{lang}.yaml",
+                                          "select": ["/*/title"]}])
+        self.answer(503, {"error": "busy"})
+        rc, out = self.cmd(tf.cmd_run)
+        self.assertEqual(rc, 4, out)
+        self.assertEqual(out.count("WAIT ["), 3)
+        self.assertIn("stopped answering", out)
+
     def test_an_oversized_reply_is_refused(self):
         self.answer(200, b"x" * (tf.MAX_REPLY_BYTES + 10))
         rc, out = self.cmd(tf.cmd_run)
@@ -129,6 +141,18 @@ class TestDiskFull(_H):
         self.assertIn("the disk is full", out)
         m = tf.load_manifest(self.site)
         self.assertEqual(tf.classify(self.site, m, self.rel, "ja")[0], "CURRENT")
+
+    def test_writing_a_catalog(self):
+        write(os.path.join(self.root, "d.yaml"), "a:\n  title: One\n")
+        self.site = self.make_site(catalogs=[{"source": "d.yaml", "out": "i18n/d.{lang}.yaml",
+                                              "select": ["/*/title"]}])
+        with self.full("d.ja.yaml"):
+            rc, out = self.cmd(tf.cmd_run)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("the disk is full", out)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "i18n/d.ja.yaml")))
+        self.assertEqual(self.cmd(tf.cmd_run)[0], 0)      # room again: it catches up
+        self.assertTrue(os.path.exists(os.path.join(self.root, "i18n/d.ja.yaml")))
 
     def test_no_backup_no_overwrite(self):
         self.assertEqual(self.cmd(tf.cmd_run)[0], 0)
@@ -230,6 +254,12 @@ class TestOnHold(_H):
         self.cmd(tf.cmd_hold, reason=["the", "card", "is", "lent", "out"], clear=False)
         lines = "\n".join(tf.summary_lines(tf.collect_pending([self.site])))
         self.assertEqual(lines.count("On hold for less than a day: the card is lent out."), 1)
+        self.assertEqual(self.cmd(tf.cmd_run)[0], 0)
+        self.assertEqual(tf.collect_pending([self.site])["holds"], {})
+
+    def test_a_clean_run_with_nothing_to_do_ends_the_hold(self):
+        self.assertEqual(self.cmd(tf.cmd_run)[0], 0)
+        self.cmd(tf.cmd_hold, reason=["lent"], clear=False)
         self.assertEqual(self.cmd(tf.cmd_run)[0], 0)
         self.assertEqual(tf.collect_pending([self.site])["holds"], {})
 

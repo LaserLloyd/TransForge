@@ -22,8 +22,8 @@ CHILD = textwrap.dedent("""
     tf.STATE_DIR = os.path.join(root, "_state")
     tf.Rig = el.FakeRig
     real = tf.write_atomic
-    def write_then_die(path, text, mode=0o644):
-        real(path, text, mode)
+    def write_then_die(path, text, mode=0o644, **kw):
+        real(path, text, mode, **kw)
         if path.endswith(".ja.md"):
             os._exit(137)
     tf.write_atomic = write_then_die

@@ -5688,7 +5688,7 @@ def _finish_run(info, rc):
         rows = scan_site(site, load_manifest(site))
         note_behind(site, rows)
         incomplete_copies(site, rows, write=True)
-        if info.get("ok"):
+        if info.get("ok") or rc == 0:      # a clean finish: nothing holds it any more
             set_hold(site, None)
         note_run(site, {"finished": now_iso(), "exit": rc,
                         "note": info.get("note") or RUN_NOTES.get(rc, f"exit {rc}"),
@@ -6170,9 +6170,16 @@ def _cmd_run(args, sites, box, info):
         if lease_state["stop"]:
             results["leased"] += cat_pending
             return
-        cres = run_catalogs(site, rig, langs, files=files, force=args.force,
-                            workers=workers, gate=lease_gate, follow=follow,
-                            retry_failed=retry_failed, stamp=stamp)
+        try:
+            cres = run_catalogs(site, rig, langs, files=files, force=args.force,
+                                workers=workers, gate=lease_gate, follow=follow,
+                                retry_failed=retry_failed, stamp=stamp)
+        except OSError as e:
+            if e.errno not in DISK_ERRNOS:
+                raise
+            lease_state.update(stop=True, disk=disk_message(e), holder="a full disk")
+            print("STOP " + disk_message(e), file=sys.stderr)
+            return
         print(f"catalogs: {cres['ok']} string(s) ok, {cres['fail']} failed (English "
               f"kept for those), {cres['leased']} deferred")
         results["fail"] += cres["fail"]
@@ -6181,6 +6188,10 @@ def _cmd_run(args, sites, box, info):
             lease_state["auth"] = True
         if cres.get("quota"):
             results["quota"] = results.get("quota", 0) + cres["quota"]
+        if cres.get("down") and not lease_state.get("down"):
+            lease_state.update(stop=True, down=cres["down"], holder="a silent server")
+            print(f"STOP the model server stopped answering ({cres['down']}); the next "
+                  "run tries again", file=sys.stderr)
         info["catalogs_deferred"] = bool(cres["leased"])
 
     # Catalog strings normally come after the pages. When the last run had to
@@ -6234,7 +6245,7 @@ def _cmd_run(args, sites, box, info):
         for args_ in unanswered:          # others were answered: these are page failures
             record_failure(site, *args_)
         results["fail"] += len(unanswered)
-    elif unanswered:
+    elif unanswered or lease_state.get("down"):
         info["note"] = "stopped: the model server did not answer"
         return 4
     if lease_state.get("auth"):
