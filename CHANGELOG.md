@@ -16,8 +16,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
 - With `--stop-after`, a page cut off three times is tried once a day instead of in
   every run, and at once when its English changes.
 - A 5xx answer when a run starts exits 4 (unreachable), not 1.
+- A hold for more urgent work on the GPU server (`priority_hold`, `model_busy`,
+  ...) is waited out within `--stop-after` and then exits 6 (deferred). It used
+  to end as exit 4 after three tries, or exit 1 while loading. `single` and `text`
+  also exit 6, with one line instead of a traceback, when the card is taken.
 
 ### Added
+- `--priority 1|2|3` on `run`, `repair` and `single`: overrides the configured
+  tier for the lease, the load and every model call of that command.
 - `pending`: what waits for translation, why, for how long and what happens
   next, in plain words or as `--json`. `status` now starts with a short summary
   in the same words; its tables are unchanged.

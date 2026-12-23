@@ -28,8 +28,9 @@ Commands:
                                            (shown by pending and status)
   plan     [--site X] [--langs ..]         list the jobs run would execute
   run      [--site X] [--langs ..] [--files ..] [--force] [--dry-run]
-           [--workers N] [--no-warmup] [--limit N]
+           [--workers N] [--no-warmup] [--limit N] [--priority 1|2|3]
   single   FILE --lang L [--out PATH]      translate one arbitrary page
+           [--priority 1|2|3]
   text     [TEXT] --to LANG [--from LANG]  translate stdin/arg as PLAIN TEXT
            [--model ID] [--json]           (no frontmatter/HTML rules; a
                                             pasted paragraph or chat export)
@@ -59,9 +60,10 @@ Exit codes: 0 ok · 1 translation/verify failures, or a page written with a
             disk · 2 usage/config (also: the server refused credentials / the
             lease list with 401/403, or a content folder is missing) ·
             4 rig unreachable or not answering · 5 model missing on rig ·
-            6 deferred, nothing is wrong (the GPU is leased, another transforge
-            command holds the site, or a sibling changed during the run): run
-            again later · 7 `review`: API key variable not set ·
+            6 deferred, nothing is wrong (the GPU is leased or kept for more
+            urgent work, another transforge command holds the site, or a
+            sibling changed during the run): run again later ·
+            7 `review`: API key variable not set ·
             8 cloud plan exhausted (HTTP 402 on `backend = "openai"`; no retry,
             wait for the plan window to reset)
 
@@ -179,6 +181,26 @@ class RigLeased(RuntimeError):
         super().__init__(msg)
         self.lease = lease if isinstance(lease, dict) else {}
         self.retry_after_s = retry_after_s
+
+
+# "Come back later, nothing is wrong": a more urgent load is under way, or the
+# model or the card is busy. Waited out (Rig.wait_out_hold), never an error.
+HOLD_CODES = ("priority_hold", "model_busy", "benchmark_busy", "model_benchmarking")
+# Our own place on the card was given to more urgent work: asking again under
+# the old lease cannot help, so the run stands down at once.
+MOVED_CODES = ("preempted", "preempting")
+HOLD_WAIT_S = 600       # how long one hold is waited out without --stop-after
+HOLD_GRACE_S = 60       # ... and at least this long, so a page in flight can finish
+HOLD_HOLDER = "more urgent work"
+
+
+class RigHeld(RigLeased):
+    """The server kept this run waiting for more urgent work for longer than
+    the run may wait. Everything that defers a page or a run on a lease does the
+    same here (exit 6); nothing is counted against a page or the server."""
+    def __init__(self, msg, code=None, retry_after_s=None):
+        super().__init__(msg, {"holder": HOLD_HOLDER, "kind": code or "priority_hold"},
+                         retry_after_s)
 
 
 def sf_error(e):
@@ -1176,6 +1198,8 @@ class Rig:
         self._active = None           # the placement option this run settled on
         self.served = False           # a model call has been answered
         self.forbidden = 0            # 403 answers to model calls
+        self.hold_until = None        # time.monotonic() at which a hold is no longer waited out
+        self.held = False             # the last answer was "wait", and nothing since
 
     def _req(self, method, path, body=None, need_key=False, timeout=30):
         headers = {"Content-Type": "application/json"}
@@ -1198,6 +1222,27 @@ class Rig:
                 raise ValueError("the server's reply is larger than 8 MB")
             raw = data.decode("utf-8")
             return json.loads(raw) if raw else {}
+
+    def wait_out_hold(self, code, retry, since):
+        """Sleep before the same request is sent again, or raise RigHeld when
+        the time for waiting is used up. `since`: when this request first met
+        the hold. Waiting lasts until `hold_until` (the run's --stop-after), or
+        HOLD_WAIT_S without one."""
+        said = f"the server is holding this work back for {HOLD_HOLDER} [{code}]"
+        if code in MOVED_CODES:
+            self.held = True
+            raise RigHeld(said, code, retry)
+        now = time.monotonic()
+        limit = since + HOLD_WAIT_S if self.hold_until is None else self.hold_until
+        limit = max(limit, since + HOLD_GRACE_S)
+        if now >= limit:
+            raise RigHeld(said, code, retry)
+        if not self.held:
+            self.held = True
+            print(f"waiting: {said}, for at most {max(1, round((limit - now) / 60))} min",
+                  file=sys.stderr)
+        self.touch_lease()            # a long wait must not let our own lease lapse
+        time.sleep(min(max(float(retry or 10), 1.0), 60.0, max(limit - now, 1.0)))
 
     def api_key(self):
         """The StudioForge bearer key, or "" (see API_KEY_ENV above)."""
@@ -1367,8 +1412,8 @@ class Rig:
                     "idle_ttl_s": TF_LEASE_TTL_S, "priority": self.site.priority,
                     "force": False}
             try:
-                data = self._req("POST", "/api/leases", body=body, need_key=True,
-                                 timeout=600)
+                data = self._past_holds(lambda b=body: self._req(
+                    "POST", "/api/leases", body=b, need_key=True, timeout=600))
             except urllib.error.HTTPError as e:
                 if e.code in (403, 404, 405):
                     e.close()
@@ -1381,7 +1426,7 @@ class Rig:
                     return
                 if e.code == 401:
                     raise
-                code, retry, lease, body_txt = sf_error(e)
+                code, retry, lease, body_txt = e.sf
                 if e.code == 409 or code in ("gpu_leased", "lease_conflict", "lease_vacating"):
                     blocker = blocker or (lease or {}).get("holder") or "another holder"
                     continue              # this option is taken: try the next one
@@ -1396,6 +1441,25 @@ class Rig:
             return
         print(f"rig leased by '{blocker}' — backing off", file=sys.stderr)
         sys.exit(6)
+
+    def _past_holds(self, send):
+        """send(), again after every hold. Any other refusal is raised with its
+        parsed answer as `.sf` (the body of an HTTPError reads only once)."""
+        since = None
+        while True:
+            try:
+                out = send()
+                self.held = False
+                return out
+            except urllib.error.HTTPError as e:
+                if e.code in (401, 403, 404, 405):
+                    raise
+                e.sf = sf_error(e)
+                code, retry = e.sf[0], e.sf[1]
+                if code not in HOLD_CODES + MOVED_CODES:
+                    raise
+                since = time.monotonic() if since is None else since
+                self.wait_out_hold(code, retry, since)
 
     def touch_lease(self):
         if not self._lease_id:
@@ -1456,7 +1520,8 @@ class Rig:
                 self._req("POST", path, body=body, need_key=True, timeout=600)
                 return n
             except urllib.error.HTTPError as e:
-                code, retry, lease, _ = sf_error(e)
+                e.sf = sf_error(e)        # the body reads only once: kept for the caller
+                code = e.sf[0]
                 if e.code == 507 and code not in ("gpu_leased", "allowed_devices_unavailable"):
                     last = e
                     continue
@@ -1507,8 +1572,9 @@ class Rig:
         payload.update(self.site.extra_params or {})
 
     def _chat(self, payload):
-        last_err = None
-        for attempt in range(3):
+        last_err, held_since, attempt = None, None, -1
+        while attempt < 2:
+            attempt += 1
             try:
                 data = self._req("POST", "/v1/chat/completions", body=payload,
                                  timeout=self.site.api_timeout)
@@ -1519,6 +1585,7 @@ class Rig:
                         f"wrong model served: asked {self.site.model!r}, got {served!r}")
                 msg = data["choices"][0]["message"]
                 self.served = True            # the key got a real answer
+                self.held = False
                 msg["content"] = re.sub(r"<think>.*?</think>", "",
                                         msg.get("content") or "", flags=re.DOTALL).strip()
                 return data
@@ -1538,11 +1605,18 @@ class Rig:
                     # Somebody's lease covers the card: not a retry, a hand-off
                     # to the lease gate (benchmark => the run stands down).
                     raise RigLeased(last_err, lease, retry)
+                if code in HOLD_CODES + MOVED_CODES and not self.site.openai:
+                    # not a failed try: more urgent work is loading, or the
+                    # model is busy. Wait as long as the run may, then defer.
+                    held_since = time.monotonic() if held_since is None else held_since
+                    self.wait_out_hold(code, retry, held_since)
+                    attempt -= 1
+                    continue
                 if code in ("insufficient_vram", "allowed_devices_unavailable",
                             "context_exceeded", "model_not_found"):
                     raise RuntimeError(last_err)     # retrying cannot change it
                 if e.code in (429, 500, 502, 503, 504) and attempt < 2:
-                    # priority_hold / busy: the rig says how long, capped so a
+                    # overloaded: the server says how long, capped so a
                     # worker never sleeps through the whole run.
                     time.sleep(min(float(retry), 60.0) if retry else 6 * (attempt + 1))
                     continue
@@ -1630,16 +1704,25 @@ class LoadDoesNotFit(RuntimeError):
 
 
 def _load_with_retries(rig, load):
-    """Run `load()` (one load-recommended call), waiting out 503/507 holds.
-    A benchmark lease on the card = stand down (exit 6)."""
-    for attempt in range(6):
+    """Run `load()` (one load call), waiting out 503/507 refusals; a hold for
+    more urgent work costs no try (Rig.wait_out_hold). A benchmark lease on the
+    card = stand down (exit 6)."""
+    held_since, attempt = None, -1
+    while attempt < 5:
+        attempt += 1
         try:
             load()
+            rig.held = False
             break
         except urllib.error.HTTPError as e:
             if e.code in (401, 403):
                 raise     # credentials: the caller prints the hint, exit 2
-            code, retry, lease, body = sf_error(e)
+            code, retry, lease, body = getattr(e, "sf", None) or sf_error(e)
+            if code in HOLD_CODES + MOVED_CODES:
+                held_since = time.monotonic() if held_since is None else held_since
+                rig.wait_out_hold(code, retry, held_since)
+                attempt -= 1
+                continue
             if code == "gpu_leased":
                 # A benchmark lease means stand down (exit 6, same as the
                 # lease gate above); any other holder is waited for by
@@ -5884,8 +5967,15 @@ def sweep_temporaries(site):
                     os.remove(path)
 
 
+def with_priority(site, args):
+    """The site with the tier given on the command line (--priority): it then
+    counts for the lease, the load and every model call of this command."""
+    tier = getattr(args, "priority", None)
+    return site_variant(site, priority=int(tier)) if tier else site
+
+
 def _cmd_run(args, sites, box, info):
-    site = pick_site(sites, args.site)
+    site = with_priority(pick_site(sites, args.site), args)
     site.glossary_notice()
     manifest = load_manifest(site, writer=not args.dry_run)
     langs = args.langs or site.languages
@@ -6062,7 +6152,11 @@ def _cmd_run(args, sites, box, info):
             if lease_state["stop"]:
                 return True
             if stop_after and time.monotonic() - t_start >= stop_after:
-                lease_state["stop"] = lease_state["budget"] = True
+                lease_state["stop"] = True
+                if getattr(rig, "held", False):     # spent waiting, not working
+                    lease_state["holder"] = HOLD_HOLDER
+                else:
+                    lease_state["budget"] = True
                 return True
             if time.monotonic() - lease_state["checked"] < 60:
                 return False
@@ -6377,6 +6471,11 @@ def _cmd_run(args, sites, box, info):
         except RigAuthError as e:
             print(str(e), file=sys.stderr)
             return None, USAGE_ERROR
+        except RigLeased as e:
+            print(f"rig leased by '{e.lease.get('holder') or '?'}' ({e}) — backing off",
+                  file=sys.stderr)
+            info["note"] = f"put off: the graphics card was busy ({HOLD_HOLDER})"
+            return None, 6
         except RuntimeError as e:
             print(f"warmup failed: {e}", file=sys.stderr)
             return None, 1
@@ -6386,6 +6485,8 @@ def _cmd_run(args, sites, box, info):
             return None, SITE_BUSY
 
     rig = Rig(site)
+    if stop_after:
+        rig.hold_until = t_start + stop_after
     if site.devices:
         box.append(rig)       # only a pinned run can hold a lease
     workers, code = connect()
@@ -7697,6 +7798,7 @@ def cmd_single(args, sites):
             site = s
             break
     site = site or (pick_site(sites, args.site) if args.site else next(iter(sites.values())))
+    site = with_priority(site, args)
     rig = Rig(site)
     if not args.no_warmup:
         warmup(site, rig, quiet=True)
@@ -7741,6 +7843,8 @@ def cmd_text(args, sites):
     except RigAuthError as e:
         print(str(e), file=sys.stderr)
         return USAGE_ERROR
+    except RigLeased:
+        raise                         # main(): one line, exit 6
     except RuntimeError as e:
         print(f"warmup failed: {e}", file=sys.stderr)
         return 1
@@ -7748,6 +7852,8 @@ def cmd_text(args, sites):
     tr = Translator(site, rig)
     try:
         out = tr.translate_text(text, args.to, args.from_lang)
+    except RigLeased:
+        raise
     except RuntimeError as e:
         print(f"translation failed: {e}", file=sys.stderr)
         return 1
@@ -8107,6 +8213,13 @@ def main():
         if files:
             p.add_argument("--files", nargs="*")
 
+    def priority(p):
+        p.add_argument("--priority", type=int, choices=(1, 2, 3),
+                       help="how urgent this is for the GPU server: 1 = a person is using "
+                            "it now, 2 = automated work somebody waits for, 3 = background; "
+                            "overrides the config for the lease, the load and every model "
+                            "call (StudioForge backend only)")
+
     p = sub.add_parser("status"); common(p, langs=False)
     p.add_argument("--all", action="store_true")
     p.add_argument("-v", "--verbose", action="store_true")
@@ -8137,7 +8250,7 @@ def main():
     p = sub.add_parser("plan"); common(p, files=True)
     p.add_argument("--force", action="store_true")
     p.add_argument("--follow-english", action="store_true", help=follow_help)
-    p = sub.add_parser("run"); common(p, files=True)
+    p = sub.add_parser("run"); common(p, files=True); priority(p)
     p.add_argument("--retry-failed", action="store_true",
                    help="also send catalog strings kept English after failing the "
                         "checks once more (with --files CATALOG nothing else runs)")
@@ -8156,6 +8269,7 @@ def main():
         "repair", help="re-translate only the parts of translated pages that lost a number",
         description=cmd_repair.__doc__)
     common(p, files=True)
+    priority(p)
     p.add_argument("--hand", action="store_true",
                    help="also repair pages a person edited or made (the part is "
                         "replaced only if the new text carries every number; the "
@@ -8174,6 +8288,7 @@ def main():
     p.add_argument("file"); p.add_argument("--lang", required=True)
     p.add_argument("--out"); p.add_argument("--site")
     p.add_argument("--no-warmup", action="store_true")
+    priority(p)
     p = sub.add_parser(
         "text",
         help="translate a pasted paragraph or chat export as plain text",
@@ -8266,6 +8381,10 @@ def main():
     except QuotaExhausted as e:
         print(str(e), file=sys.stderr)
         rc = QUOTA_EXHAUSTED
+    except RigLeased as e:
+        print(f"rig leased by '{e.lease.get('holder') or '?'}' ({e}) — backing off",
+              file=sys.stderr)
+        rc = SITE_BUSY
     except (urllib.error.URLError, ConnectionError, TimeoutError, ServerDown) as e:
         print(f"rig unreachable: {e}", file=sys.stderr)
         rc = 4

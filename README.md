@@ -198,6 +198,7 @@ MIT No Attribution ([MIT-0](LICENSE)). Releases up to 0.2.0 were MIT. Changes ar
 
 ## Recent updates
 
+- **2026-12-24 (on `dev`, after 0.4.0):** `run`, `repair` and `single` take `--priority 1|2|3`, so an urgent translation can go ahead of background work on a shared GPU server. When the server is busy with something more urgent, a run now waits and, if its time runs out, is put off for the next slot instead of being reported as "rig unreachable".
 - **2026-12-23 (on `dev`, after 0.4.0):** You can put back a translation that a run replaced with `restore`, and `pending` now says what is waiting, why, and what happens next. One page the server cannot handle, a full disk or a half-saved file no longer stops or damages the rest, and a run never reports work as finished while something is still held back.
 
 Older changes: [CHANGELOG.md](CHANGELOG.md).

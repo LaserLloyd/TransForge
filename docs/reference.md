@@ -47,7 +47,7 @@ translate_fields = ["title", "excerpt"]
 | `devices` | unset | GPU indexes to pin every model load to, e.g. `[2]` (a single 24 GB card). Unset or `[]` = the rig's planner chooses, as before. See "Pinning to one GPU" below. `studioforge` backend only |
 | `temperature` | `0.3` | Sampling temperature |
 | `api_timeout` | `300` | Seconds per `/v1/chat/completions` call |
-| `priority` | `3` | Load priority tier — background, never displaces chat models |
+| `priority` | `3` | How urgent the work is for StudioForge, sent with the lease, the load and every model call: `1` a person is using it now, `2` automated work somebody waits for, `3` background, never displaces chat models. `--priority` on `run`, `repair` and `single` overrides it for one command |
 | `disable_thinking` | `true` | Sends `chat_template_kwargs.enable_thinking = false` |
 | `prompt_template` | `"instruct"` | `"instruct"` for general instruct models, `"hunyuan-mt"` for pure-MT models (Hy-MT2 etc.) |
 | `max_tokens_fm` | `8192` | Token budget for a frontmatter call |
@@ -291,8 +291,9 @@ transforge hold ["REASON"] [--clear] [--site X]
 transforge plan   [--site X] [--langs ..] [--files ..] [--force] [--follow-english]
 transforge run    [--site X] [--langs ..] [--files ..] [--force] [--dry-run]
                   [--workers N] [--no-warmup] [--limit N] [--follow-english]
-                  [--stop-after SECONDS] [--retry-failed]
+                  [--stop-after SECONDS] [--retry-failed] [--priority 1|2|3]
 transforge single FILE --lang L [--out PATH] [--site X] [--no-warmup]
+                  [--priority 1|2|3]
 transforge text   [TEXT] --to LANG [--from LANG] [--model ID] [--json]
                   [--site X] [--no-warmup]     plain text from TEXT or stdin
 transforge accept [--site X] [--langs ..] [--files ..] [--all] [--release]
@@ -300,6 +301,7 @@ transforge baseline [--site X] [--from DIR ..] [--untracked-from DIR] [--adopt-u
                                               record section baselines (manifest only)
 transforge repair [--site X] [--langs ..] [--files ..] [--hand] [--links] [--dry-run]
                   [--workers N] [--no-warmup] [--limit N] [--stop-after SECONDS]
+                  [--priority 1|2|3]
                                               re-translate only the parts that lost a number
 transforge verify [--site X]                  re-run structural checks on outputs
 transforge warmup [--site X]                  load the model on a sane plan
@@ -477,9 +479,10 @@ Re-run them deliberately with `--force --files ...`, or leave them.
    `parallel >= 2` (or `>= 1` when `concurrency` is an integer), keep it.
 4. Otherwise unload a degenerate resident (a leftover JIT single-slot load —
    `load-recommended` would return that plan unchanged) and call
-   `load-recommended` with `ctx_size = ctx_per_slot` and `priority = 3`, so the
+   `load-recommended` with `ctx_size = ctx_per_slot` and the configured `priority` (3), so the
    load queues behind chat models rather than evicting them. `503`/`507`
-   responses carrying `retry_after_s` are honoured, up to 6 attempts.
+   responses carrying `retry_after_s` are honoured, up to 6 attempts; a hold for
+   more urgent work is waited out instead (see [Holds](#holds)).
 5. Wait for `state == "ready"` (up to 900 s).
 
 Worker count is the model's live `parallel` slot count when
@@ -495,6 +498,17 @@ instead of reading as "no lease"; an unreachable StudioForge or a 404/5xx on the
 `--no-warmup` skips the model load and plan check (steps 2–5), not the lease check everywhere: `run` still reads
 `/api/leases` once before the first job (exit **6** if a benchmark holds a lease), while `single` and `text` with
 `--no-warmup` make no lease check at all.
+
+### Holds
+
+StudioForge answers `503` with `priority_hold`, `model_busy`, `benchmark_busy`
+or `model_benchmarking` while something more urgent loads or runs. That is not a
+failure: the same request is sent again when the server says so, until the
+`--stop-after` time of the run is used up (without it: 10 minutes for one hold).
+Then the page is deferred and the command exits **6**, printing
+`rig leased by 'more urgent work'`; nothing is counted against the page. A page in
+flight when the time is up gets at least one more minute. `preempted` and
+`preempting` (the card was given to somebody else) defer at once.
 
 ### Pinning to one GPU (`devices`)
 
