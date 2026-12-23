@@ -258,8 +258,8 @@ class TestJournal(_S):
         write(self.sib_abs, sib)
         real = tf.write_atomic
 
-        def die_after(path, text, mode=0o644):
-            real(path, text, mode)
+        def die_after(path, text, *a, **kw):
+            real(path, text, *a, **kw)
             if path == self.sib_abs:
                 raise KeyboardInterrupt
         with mock.patch.object(tf, "write_atomic", die_after), \

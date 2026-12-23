@@ -92,6 +92,33 @@ class TestOnePageTheServerCannotAnswer(_Runs):
         self.assertEqual(rc, 1, out)
         self.assertIn("1 failed", out)
 
+    def test_an_answer_that_failed_the_checks_is_an_answer(self):
+        self.more("zed", text=page("other", "aa", "bb"))
+
+        def chat(real, text):
+            if "intro" in text:
+                raise tf.ServerDown("t")
+            return {"choices": [{"message": {"content": "no"}, "finish_reason": "stop"}]}
+        self.rig(chat)
+        rc, out = self.cmd(tf.cmd_run)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("2 failed", out)
+
+    def test_pending_names_the_page_that_got_no_answer(self):
+        self.rig(silent_for("intro"))
+        self.assertEqual(self.cmd(tf.cmd_run)[0], 4)
+        self.assertIn("gave no answer", self.items()["no_answer"]["reason"])
+
+    def test_two_board_texts_in_many_languages_are_enough_to_stop(self):
+        os.remove(self.src_abs)
+        write(os.path.join(self.root, "d.yaml"), "a:\n  title: One\nb:\n  title: Two\n")
+        self.site = self.make_site(languages=self.LANGS, catalogs=[
+            {"source": "d.yaml", "out": "i18n/d.{lang}.yaml", "select": ["/*/title"]}])
+        self.rig(silent_for(""))
+        rc, out = self.cmd(tf.cmd_run, langs=self.LANGS)
+        self.assertEqual(rc, 4, out)
+        self.assertEqual(out.count("WAIT ["), 2)
+
     def test_a_refused_key_is_not_hidden_by_a_time_out(self):
         self.more("zed")
         n = []
@@ -120,6 +147,16 @@ class TestCutOffPages(_Runs):
         write(self.src_abs, page("short now", "a", "b"))
         self.assertEqual(self.cmd(tf.cmd_run, stop_after=300)[0], 0)
         self.assertEqual(self.state(), "CURRENT")
+
+    def test_an_attempt_taken_back_does_not_use_up_the_day(self):
+        self.cut(tf.sha256_text(PAGE))
+        d = tf.load_failures(self.site)
+        k = tf.manifest_key(self.rel, "ja")
+        d[k]["last"] = "2026-01-01T00:00:00Z"
+        tf._save_failures(self.site, d)
+        tf.note_attempt(self.site, self.rel, "ja", 1, tf.sha256_text(PAGE))
+        tf.note_attempt(self.site, self.rel, "ja", -1)
+        self.assertEqual(tf.load_failures(self.site)[k]["last"], "2026-01-01T00:00:00Z")
 
     def test_one_try_a_day(self):
         self.cut(tf.sha256_text(PAGE))
@@ -173,6 +210,19 @@ class TestRestoreTellsTheTruth(_Runs):
         self.assertNotIn("older English", out)
         self.assertEqual(self.state(), "EDITED")
 
+    def test_a_kill_between_the_copy_and_the_record(self):
+        for root, _, names in os.walk(os.path.join(tf.STATE_DIR, "backups")):
+            for n in names:
+                if n.endswith(tf.ENTRY_SUFFIX):        # made days ago, as in real life
+                    p = os.path.join(root, n)
+                    e = tf.read_state(p)
+                    tf.write_state(p, {**e, "translated_at": "2026-01-01T00:00:00Z"})
+        with mock.patch.object(tf.Manifest, "set", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            self.restore()
+        self.assertEqual(tf.read_text(self.sib_abs), self.first)
+        self.assertEqual(self.state(), "EDITED+STALE")
+
     def test_two_restores_in_one_second_keep_both_texts(self):
         write(self.sib_abs, tf.read_text(self.sib_abs) + "<p>手で直した</p>\n")
         edited = tf.read_text(self.sib_abs)
@@ -206,6 +256,10 @@ class TestVerifyCopiesThatAreBehind(_Runs):
     def test_an_emptied_copy_fails(self):
         write(self.sib_abs, "")
         self.assertEqual(self.cmd(tf.cmd_verify)[0], 1)
+
+    def test_a_page_that_grew_a_lot_does_not_make_its_copy_bad(self):
+        write(self.src_abs, page("newer " * 2000, "alpha", "beta"))
+        self.assertEqual(self.cmd(tf.cmd_verify)[0], 0)
 
     def test_merely_behind_passes(self):
         self.assertEqual(self.cmd(tf.cmd_verify)[0], 0)
@@ -323,6 +377,55 @@ class TestWhatIsUnderneath(_Runs):
         os.remove(self.src_abs)
         self.assertIn("1 deleted or renamed page(s) still have copies",
                       tf.summary_lines(tf.collect_pending([self.site]))[0])
+
+    def test_bytes_that_are_not_utf8_are_never_published(self):
+        self.assertEqual(self.cmd(tf.cmd_run)[0], 0)
+        good = tf.read_text(self.sib_abs)
+        for where in ("title: ", "alpha"):            # frontmatter, then the middle
+            with self.subTest(where):
+                raw = PAGE.replace(where, where + "caf@", 1).encode().replace(b"@", b"\xe9")
+                with open(self.src_abs, "wb") as f:
+                    f.write(raw)
+                rc, out = self.cmd(tf.cmd_run)
+                self.assertEqual(rc, 6, out)
+                self.assertEqual(tf.read_text(self.sib_abs), good)
+                self.assertIn("english_unfinished", self.items())
+
+    def test_a_persons_copy_in_another_encoding_is_left_for_them(self):
+        self.site = self.make_site(follow_english=True)
+        self.assertEqual(self.cmd(tf.cmd_run)[0], 0)
+        with open(self.sib_abs, "ab") as f:
+            f.write(b"<p>\x93quoted\x94</p>\n")
+        with open(self.sib_abs, "rb") as f:
+            mine = f.read()
+        write(self.src_abs, page("changed", "alpha", "beta"))
+        self.assertEqual(self.cmd(tf.cmd_run)[0], 6)
+        tf.relink_site(self.site, tf.load_manifest(self.site), ["ja"], None, False)
+        with open(self.sib_abs, "rb") as f:
+            self.assertEqual(f.read(), mine)
+        self.assertIn("copy_unreadable", self.items())
+        # --force --files is a person's order; `restore` brings the bytes back
+        self.assertEqual(self.cmd(tf.cmd_run, force=True, files=[self.rel])[0], 0)
+        self.cmd(tf.cmd_restore, files=[self.rel], list=False, stamp=None, dry_run=False)
+        with open(self.sib_abs, "rb") as f:
+            self.assertEqual(f.read(), mine)
+
+    def test_other_work_does_not_hide_a_held_page(self):
+        self.more("zed")
+        write(self.src_abs, "---\ntitle: T\n")
+        self.cmd(tf.cmd_hold, reason=["x"], clear=False)
+        rc, out = self.cmd(tf.cmd_run)
+        self.assertEqual(rc, 6, out)
+        self.assertIn("1 ok", out)
+        self.assertIn("wait", self.last()["note"])
+
+    def test_an_emptied_catalog_alone_is_not_all_current(self):
+        self.catalog("a")
+        self.assertEqual(self.cmd(tf.cmd_run)[0], 0)
+        write(os.path.join(self.root, "a.yaml"), "")
+        rc, out = self.cmd(tf.cmd_run)
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn("are current", out)
 
 
 class TestTheCloudIsNeverUsedByAccident(_Runs):

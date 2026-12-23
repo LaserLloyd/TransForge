@@ -205,7 +205,7 @@ class TestSiteUnderneath(_H):
         for text in ("", "---\ntitle: T\n"):
             write(self.src_abs, text)
             rc, out = self.cmd(tf.cmd_run)
-            self.assertIn("empty or half-written", out)
+            self.assertIn("empty, half-written", out)
             self.assertEqual(tf.read_text(self.sib_abs), self.copy)
 
     def test_a_missing_content_folder_forgets_nothing(self):

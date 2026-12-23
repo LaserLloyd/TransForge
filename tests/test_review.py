@@ -471,8 +471,8 @@ class TestCmdReview(ReviewHarness):
                                            ensure_ascii=False, default=str)
         real = tf.write_atomic
 
-        def die_after(path, text, mode=0o644):
-            real(path, text, mode)
+        def die_after(path, text, *a, **kw):
+            real(path, text, *a, **kw)
             if path.endswith(".ja.md"):
                 raise KeyboardInterrupt
         tf.write_atomic = die_after

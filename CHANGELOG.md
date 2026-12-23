@@ -63,6 +63,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
 - A damaged state file is replaced by its previous good copy.
 - A half-saved English page, an emptied catalog source or a missing content folder
   can no longer empty or forget translated copies.
+- A page or copy that is not valid UTF-8 is left alone and named, instead of ending
+  the run or being published with broken characters.
 - An English page edited while a run is under way is taken up by the next run, never
   recorded as translated.
 

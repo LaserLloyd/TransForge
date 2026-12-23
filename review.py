@@ -468,6 +468,9 @@ def cmd_review(args, sites):
                       file=sys.stderr)
                 stats["skipped"] += 1
                 continue
+            if tfmod.bad_bytes(out_abs):
+                print(f"SKIP {lang} {rel_src}: not valid UTF-8; left alone", file=sys.stderr)
+                continue
             cur_text = tfmod.read_text(out_abs)
             if state in ("EDITED", "EDITED+STALE"):
                 if not args.include_edited:
@@ -599,7 +602,7 @@ def cmd_review(args, sites):
                 stats["fail"] += 1
                 exit_code = 1
                 continue
-            tfmod.backup_existing(site, out_abs, stamp)
+            tfmod.backup_existing(site, out_abs, stamp, entry)
             new_parts, _, _ = extract_sections(new_text, rc.sections)
             new_common = {k: new_parts[k] for k in src_common if k in new_parts}
             record = {

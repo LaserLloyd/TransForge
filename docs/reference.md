@@ -264,14 +264,15 @@ Trouble that is not the page's fault is handled apart from verification:
 
 | What happens | What the run does | Exit |
 |---|---|---|
-| The server gives no usable answer (unreachable, timed out, HTTP 429, 502, 503 or 504) after three tries of one request | Prints `WAIT` for the page and leaves its other languages for the next run. When three different pages got no answer with none answered in between, or nothing at all was answered, the run stops and nothing is counted against the pages; they go last in the next runs (for 20 hours), so a page the server cannot handle does not block the others. If other pages were answered, those without an answer count as page failures | 4 (1 when counted as failures) |
+| The server gives no usable answer (unreachable, timed out, HTTP 429, 502, 503 or 504) after three tries of one request | Prints `WAIT` for the page and leaves its other languages for the next run. When three different pages got no answer with none answered in between, or nothing at all was answered, the run stops and nothing is counted against the pages; they go last in the next runs (for 20 hours), so a page the server cannot handle does not block the others. If other pages were answered (a refused translation is an answer too), those without an answer count as page failures | 4 (1 when counted as failures) |
 | The disk is full or read-only | Stops with a message; files are written whole or not at all | 1 |
 | A state file (manifest, failures, behind) is damaged | Uses the previous good copy, `<name>.prev`, and says so. With no good copy, a damaged manifest stops the command; the other two start empty | as usual |
 | A folder in `content_dirs` that the manifest knows pages in is missing (a moved or half-built site) | `run` and `repair` change nothing | 2 |
-| An English page is empty, or its frontmatter is not closed | Left alone and printed as `HELD`, so a half-saved page cannot wipe its copies; `pending` names it (`english_unfinished`) | 6 when nothing else was to do |
+| An English page is empty, not valid UTF-8, or its frontmatter is not closed | Left alone and printed as `HELD`, so a half-saved page cannot wipe its copies; `pending` names it (`english_unfinished`) | 6 |
+| A copy is not valid UTF-8 (saved in another encoding) | Left alone and printed as `HELD`; save it as UTF-8 or translate it again with `--force --files` | 6 |
 | The English page changes while the run is translating it, or a copy is edited | Nothing is written for that pair; the next run takes the new text | 6 |
 | A catalog's English file has no text in it while its language file has some | That catalog is left alone and printed as `FAIL`, so hand-locked texts are not wiped | 1 |
-| With `--stop-after`, a page already cut off three times before it finished | Tried once a day, and at once when its English changes; otherwise printed as `HELD`. Run it by hand with `--files` and no time limit | 6 when nothing else was to do |
+| With `--stop-after`, a page already cut off three times before it finished | Tried once a day, and at once when its English changes; otherwise printed as `HELD`. Run it by hand with `--files` and no time limit | 6 |
 
 A copy whose English page was deleted or renamed stays on the site; `pending`
 names it (`orphan`) so that you can delete it or restore the English page. A
@@ -346,7 +347,8 @@ each with `site`, `kind` (`page` or `catalog`), `page`, `langs`,
 `new_page`, `english_changed`, `glossary_missing`, `number_retry`, `number_held`,
 `field_by_hand`, `check_failed`, `check_failed_waits`, `hand_edited`,
 `untracked`, `catalog_waiting`, `catalog_locked`, `catalog_failed`,
-`catalog_unreadable`, `cut_off`, `in_progress`, `looks_incomplete`, `orphan`, `english_unfinished`.
+`catalog_unreadable`, `cut_off`, `in_progress`, `looks_incomplete`, `orphan`, `english_unfinished`,
+`copy_unreadable`, `no_answer`.
 
 The summary at the top also shows a recorded hold, a configured but switched-off
 fallback, and, when no run has finished for two days or more while something
@@ -387,7 +389,7 @@ it. So a copy made from older English is behind again (`EDITED+STALE`), and
 whose English changed, without it runs leave the copy alone. To keep it exactly
 as it is, use `accept --files <page> --langs <lang>`; to translate it again, use
 `run --force` with the same options. A backup without a record (made by an older
-version or by the review stage) counts as behind, for a person to decide. A restored catalog
+version) counts as behind, for a person to decide. A restored catalog
 file is not protected that way: a string whose English has changed since is
 translated again unless it has `lock: true`.
 
@@ -703,7 +705,7 @@ so and exits as it would have without it. HTTP 402 from the service exits 8.
 | 2 | Usage or config error, including a missing content folder; also StudioForge answered 401/403 (missing or wrong API key) on any request, including the lease list |
 | 4 | Rig unreachable, answering with a 5xx error when the run starts, or no longer answering during it |
 | 5 | Configured model not present on the rig |
-| 6 | Deferred, nothing is wrong: the GPU is leased (every placement option, when `devices` lists several), another transforge command is working on the same site, an English page or a sibling changed during the run, or the only work left is `HELD` because of a half-written English page or a page cut off again and again. Run again later |
+| 6 | Deferred, nothing is wrong: the GPU is leased (every placement option, when `devices` lists several), another transforge command is working on the same site, an English page or a sibling changed during the run, or pages are `HELD` because of an unfinished English page, an unreadable copy or a page cut off again and again (whatever else the run wrote). Run again later |
 | 7 | `review`: the configured API-key environment variable is not set |
 | 8 | `backend = "openai"`: the cloud plan's usage window is exhausted (HTTP 402); stopped without retrying |
 
