@@ -30,10 +30,15 @@ class _Rig(FakeStudioForge):
     def __init__(self):
         super().__init__()
         self.hold, self.refusal, self.loaded = {}, HOLD, False
+        self.script = None        # script(path, body) -> True: held
         self._srv.lookup = self.lookup
 
     def lookup(self, method, path):
         body = self.requests[-1]["body"]
+        if method == "POST" and self.script:
+            held = self.script(path, body)
+            if held:
+                return self.refusal
         if method == "POST" and self.hold.get(path, 0) > 0:
             self.hold[path] -= 1
             return self.refusal
@@ -44,12 +49,12 @@ class _Rig(FakeStudioForge):
         if (method, path) == ("GET", "/api/status"):
             return 200, {"loaded": [{
                 "model_id": "vendor/m", "state": "ready",
-                "plan": {"parallel": 1, "ctx_per_slot": 16384, "devices": [1]}}]
+                "plan": {"parallel": 1, "ctx_per_slot": 16384, "devices": self.loaded}}]
                 if self.loaded else []}, {}
         if (method, path) == ("POST", LEASE):
             return 200, {"lease_id": "L1"}, {}
         if (method, path) == ("POST", LOAD):
-            self.loaded = True
+            self.loaded = body["devices"]
         if (method, path) == ("POST", CHAT):
             m = body["messages"]
             src = m[1]["content"] if m[0]["role"] == "system" else m[-1]["content"]
@@ -109,6 +114,11 @@ class TestPriorityFlag(_Cli):
         rc, out = self.cli("run", "--priority", "2")
         self.assertEqual(rc, 0, out)
         self.assertEqual(self.tiers(), {LEASE: {2}, LOAD: {2}, CHAT: {2}})
+
+    def test_it_beats_a_tier_hidden_in_the_extra_parameters(self):
+        self.config("[sites.t.extra_params]\npriority = 3\n")
+        self.assertEqual(self.cli("run", "--priority", "1")[0], 0)
+        self.assertEqual(self.tiers()[CHAT], {1})
 
     def test_without_the_flag_the_config_counts(self):
         self.assertEqual(self.cli("run")[0], 0)
@@ -192,6 +202,60 @@ class TestHolds(_Cli):
         self.sf.hold = {CHAT: 40}
         self.assertEqual(self.cli("run", "--stop-after", "1200")[0], 0)
         self.assertGreaterEqual(len(self.sf.sent("/api/leases/L1/touch")), 40)
+
+    def test_holds_that_come_and_go_never_stretch_the_run(self):
+        """One end for the whole run: not one more wait for every model call."""
+        write(self.src_abs, "---\ntitle: T\n---\n" + "".join(
+            f"<h2>Part {i}</h2>\n<p>" + f"word{i} " * 60 + "</p>\n" for i in range(12)))
+        self.config("max_chunk_chars = 400\n")
+        n = {"i": 0}
+
+        def script(path, body):
+            n["i"] += path == CHAT
+            return path == CHAT and n["i"] % 3
+        self.sf.script = script
+        rc, out = self.cli("run", "--stop-after", "60")
+        self.assert_deferred(rc, out)
+        self.assertLess(self.now, 60 + 2 * tf.HOLD_GRACE_S)
+        self.assertEqual(out.count("waiting:"), 1)
+
+    def test_time_lost_to_a_held_load_is_not_called_a_slow_page(self):
+        self.sf.hold = {LOAD: 16}                 # 320 s, then the budget ends
+        self.assert_deferred(*self.cli("run", "--stop-after", "300"))
+
+    def test_a_free_second_card_is_taken_at_once(self):
+        self.config()
+        path = os.path.join(self.root, "c.toml")
+        write(path, tf.read_text(path).replace("devices = [1]", "devices = [1, 2]"))
+        self.sf.script = lambda path, body: path == LEASE and body["devices"] == [1]
+        rc, out = self.cli("run", "--stop-after", "900")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.sf.loaded, [2])
+        self.assertLess(self.now, 5)
+
+    def test_a_held_unload_waits_too(self):
+        self.sf.loaded = [3]                      # resident on another card
+        self.sf.hold = {LOAD.replace("/load", "/unload"): 5}
+        rc, out = self.cli("run", "--stop-after", "900")
+        self.assertEqual(rc, 0, out)
+
+    def test_catalog_texts_are_deferred_the_same_way(self):
+        os.remove(self.src_abs)
+        write(os.path.join(self.root, "ui.yaml"), "k:\n  title: One\n")
+        self.config('catalogs = [{source = "ui.yaml", out = "ui.{lang}.yaml", '
+                    'select = ["/*/title"]}]\n')
+        self.sf.hold = {CHAT: 10 ** 6}
+        rc, out = self.cli("run", "--stop-after", "300")
+        self.assertEqual(rc, 6, out)
+        self.assertIn("rig leased by 'more urgent work'", out)
+
+    def test_the_cloud_fallback_is_not_started_with_no_time_left(self):
+        self.config('[sites.t.away]\nenabled = true\nendpoint = "http://127.0.0.1:9"\n'
+                    'model = "c"\napi_key_env = "K"\nafter_hours = 0\n')
+        self.sf.hold = {LOAD: 10 ** 6}
+        rc, out = self.cli("run", "--stop-after", "300")
+        self.assert_deferred(rc, out)
+        self.assertNotIn("AWAY", out)
 
     def test_a_server_that_is_really_down_still_exits_4(self):
         self.sf.refusal = (503, {}, {})

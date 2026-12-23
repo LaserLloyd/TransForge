@@ -190,7 +190,7 @@ HOLD_CODES = ("priority_hold", "model_busy", "benchmark_busy", "model_benchmarki
 # the old lease cannot help, so the run stands down at once.
 MOVED_CODES = ("preempted", "preempting")
 HOLD_WAIT_S = 600       # how long one hold is waited out without --stop-after
-HOLD_GRACE_S = 60       # ... and at least this long, so a page in flight can finish
+HOLD_GRACE_S = 30       # with it: this long after its end, so a page in flight can finish
 HOLD_HOLDER = "more urgent work"
 
 
@@ -1199,7 +1199,9 @@ class Rig:
         self.served = False           # a model call has been answered
         self.forbidden = 0            # 403 answers to model calls
         self.hold_until = None        # time.monotonic() at which a hold is no longer waited out
-        self.held = False             # the last answer was "wait", and nothing since
+        self.waiting = set()          # threads whose last answer was "wait"
+        self.held_s = 0.0             # time this run has spent waiting, over all threads
+        self._said_hold = None
 
     def _req(self, method, path, body=None, need_key=False, timeout=30):
         headers = {"Content-Type": "application/json"}
@@ -1223,26 +1225,34 @@ class Rig:
             raw = data.decode("utf-8")
             return json.loads(raw) if raw else {}
 
+    def answered(self):
+        """This thread's request got through: it is no longer held."""
+        self.waiting.discard(threading.get_ident())
+
+    def was_held(self):
+        """Is a hold, not the work, what used up this run's time?"""
+        return bool(self.waiting) or self.held_s > HOLD_GRACE_S
+
     def wait_out_hold(self, code, retry, since):
         """Sleep before the same request is sent again, or raise RigHeld when
-        the time for waiting is used up. `since`: when this request first met
-        the hold. Waiting lasts until `hold_until` (the run's --stop-after), or
-        HOLD_WAIT_S without one."""
+        the time for waiting is used up: shortly after `hold_until` (the end of
+        the run's --stop-after; one moment for the whole run, however many holds
+        it meets), or without one HOLD_WAIT_S after `since`, when this request
+        first met the hold."""
         said = f"the server is holding this work back for {HOLD_HOLDER} [{code}]"
-        if code in MOVED_CODES:
-            self.held = True
-            raise RigHeld(said, code, retry)
         now = time.monotonic()
-        limit = since + HOLD_WAIT_S if self.hold_until is None else self.hold_until
-        limit = max(limit, since + HOLD_GRACE_S)
-        if now >= limit:
+        limit = (since + HOLD_WAIT_S if self.hold_until is None
+                 else self.hold_until + HOLD_GRACE_S)
+        self.waiting.add(threading.get_ident())
+        if code in MOVED_CODES or now >= limit:
             raise RigHeld(said, code, retry)
-        if not self.held:
-            self.held = True
+        if self._said_hold is None or now - self._said_hold >= HOLD_WAIT_S:
+            self._said_hold = now
             print(f"waiting: {said}, for at most {max(1, round((limit - now) / 60))} min",
                   file=sys.stderr)
         self.touch_lease()            # a long wait must not let our own lease lapse
         time.sleep(min(max(float(retry or 10), 1.0), 60.0, max(limit - now, 1.0)))
+        self.held_s += time.monotonic() - now
 
     def api_key(self):
         """The StudioForge bearer key, or "" (see API_KEY_ENV above)."""
@@ -1405,15 +1415,22 @@ class Rig:
         todo = [o for o in self.options if o not in list(skip)]
         if not todo:
             raise RuntimeError("no placement option left to try")
-        blocker = None
-        for opt in todo:
+        blocker = since = None
+        queue = list(todo)
+        busy = None                   # (code, retry) of an option on hold this round
+        while queue or busy:
+            if not queue:             # every option was tried: wait, then all again
+                since = time.monotonic() if since is None else since
+                self.wait_out_hold(*busy, since)
+                queue, busy, blocker = list(todo), None, None
+            opt = queue.pop(0)
             body = {"devices": list(opt), "model_ids": [self.site.model],
                     "holder": TF_LEASE_HOLDER, "reason": "transforge site translation",
                     "idle_ttl_s": TF_LEASE_TTL_S, "priority": self.site.priority,
                     "force": False}
             try:
-                data = self._past_holds(lambda b=body: self._req(
-                    "POST", "/api/leases", body=b, need_key=True, timeout=600))
+                data = self._req("POST", "/api/leases", body=body, need_key=True,
+                                 timeout=600)
             except urllib.error.HTTPError as e:
                 if e.code in (403, 404, 405):
                     e.close()
@@ -1426,7 +1443,10 @@ class Rig:
                     return
                 if e.code == 401:
                     raise
-                code, retry, lease, body_txt = e.sf
+                code, retry, lease, body_txt = sf_error(e)
+                if code in HOLD_CODES + MOVED_CODES:
+                    busy = busy or (code, retry)
+                    continue              # not free now: another option may be
                 if e.code == 409 or code in ("gpu_leased", "lease_conflict", "lease_vacating"):
                     blocker = blocker or (lease or {}).get("holder") or "another holder"
                     continue              # this option is taken: try the next one
@@ -1436,6 +1456,7 @@ class Rig:
                 raise RuntimeError("lease created but the reply carries no lease id")
             self._lease_id = lid
             self._active = list(opt)
+            self.answered()
             atexit.register(self.release_lease)
             _install_sigterm_exit()
             return
@@ -1443,19 +1464,17 @@ class Rig:
         sys.exit(6)
 
     def _past_holds(self, send):
-        """send(), again after every hold. Any other refusal is raised with its
-        parsed answer as `.sf` (the body of an HTTPError reads only once)."""
+        """send(), again after every hold; any other refusal is raised."""
         since = None
         while True:
             try:
                 out = send()
-                self.held = False
+                self.answered()
                 return out
             except urllib.error.HTTPError as e:
-                if e.code in (401, 403, 404, 405):
+                if e.code != 503:
                     raise
-                e.sf = sf_error(e)
-                code, retry = e.sf[0], e.sf[1]
+                code, retry, _, _ = sf_error(e)
                 if code not in HOLD_CODES + MOVED_CODES:
                     raise
                 since = time.monotonic() if since is None else since
@@ -1495,8 +1514,9 @@ class Rig:
         return max(0, int(plan.get("parallel") or 0))
 
     def unload(self, model_id):
-        self._req("POST", f"/api/models/{urllib.parse.quote(model_id, safe='')}/unload",
-                  body={}, need_key=True, timeout=120)
+        self._past_holds(lambda: self._req(
+            "POST", f"/api/models/{urllib.parse.quote(model_id, safe='')}/unload",
+            body={}, need_key=True, timeout=120))
 
     def load_recommended(self, model_id, ctx_size, priority):
         return self._req(
@@ -1585,7 +1605,7 @@ class Rig:
                         f"wrong model served: asked {self.site.model!r}, got {served!r}")
                 msg = data["choices"][0]["message"]
                 self.served = True            # the key got a real answer
-                self.held = False
+                self.answered()
                 msg["content"] = re.sub(r"<think>.*?</think>", "",
                                         msg.get("content") or "", flags=re.DOTALL).strip()
                 return data
@@ -1712,7 +1732,8 @@ def _load_with_retries(rig, load):
         attempt += 1
         try:
             load()
-            rig.held = False
+            if held_since is not None:
+                rig.answered()
             break
         except urllib.error.HTTPError as e:
             if e.code in (401, 403):
@@ -5061,10 +5082,15 @@ def run_catalogs(site, rig, langs, files=None, force=False, workers=1,
             if first:
                 print(f"STOP [   CATALOG] {lang} {spec['source']}: {e}", file=sys.stderr)
             return
-        except RigLeased:
+        except RigLeased as e:
             with lock:
+                first = not stop["v"]
                 stop["v"] = True
                 res["leased"] += 1
+                res["holder"] = e.lease.get("holder") or "?"
+            if first:
+                print(f"SKIP [   CATALOG] {lang} {spec['source']}: rig leased by "
+                      f"'{res['holder']}' — backing off", file=sys.stderr)
             return
         except QuotaExhausted:
             with lock:
@@ -5971,7 +5997,10 @@ def with_priority(site, args):
     """The site with the tier given on the command line (--priority): it then
     counts for the lease, the load and every model call of this command."""
     tier = getattr(args, "priority", None)
-    return site_variant(site, priority=int(tier)) if tier else site
+    if not tier:
+        return site
+    extra = {k: v for k, v in (site.extra_params or {}).items() if k != "priority"}
+    return site_variant(site, priority=int(tier), extra_params=extra)
 
 
 def _cmd_run(args, sites, box, info):
@@ -6153,7 +6182,8 @@ def _cmd_run(args, sites, box, info):
                 return True
             if stop_after and time.monotonic() - t_start >= stop_after:
                 lease_state["stop"] = True
-                if getattr(rig, "held", False):     # spent waiting, not working
+                done = results["ok"] or results["attention"]
+                if not done and getattr(rig, "was_held", bool)():     # waited, not worked
                     lease_state["holder"] = HOLD_HOLDER
                 else:
                     lease_state["budget"] = True
@@ -6491,9 +6521,12 @@ def _cmd_run(args, sites, box, info):
         box.append(rig)       # only a pinned run can hold a lease
     workers, code = connect()
     if code is not None:
-        away = away_variant(site, jobs, langs, files, cat_pending) if code in (4, SITE_BUSY) else None
+        spent = stop_after and time.monotonic() - t_start >= stop_after    # waiting for a hold
+        away = (away_variant(site, jobs, langs, files, cat_pending)
+                if code in (4, SITE_BUSY) and not spent else None)
         if away is None:
             return code
+        info.pop("note", None)
         rig.release_lease()
         site, rig = away, Rig(away)
         jobs, cat_pending = away_cap(site, jobs, langs, files, cat_pending)
@@ -6527,6 +6560,8 @@ def _cmd_run(args, sites, box, info):
         results["leased"] += cres["leased"]
         if cres.get("auth"):
             lease_state["auth"] = True
+        if cres.get("holder"):        # the card is taken: no page is started either
+            lease_state.update(stop=True, holder=cres["holder"])
         if cres.get("quota"):
             results["quota"] = results.get("quota", 0) + cres["quota"]
         results["silent"] = cres.get("silent", [])

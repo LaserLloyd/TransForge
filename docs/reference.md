@@ -507,7 +507,7 @@ failure: the same request is sent again when the server says so, until the
 `--stop-after` time of the run is used up (without it: 10 minutes for one hold).
 Then the page is deferred and the command exits **6**, printing
 `rig leased by 'more urgent work'`; nothing is counted against the page. A page in
-flight when the time is up gets at least one more minute. `preempted` and
+flight when the time is up gets half a minute more. `preempted` and
 `preempting` (the card was given to somebody else) defer at once.
 
 ### Pinning to one GPU (`devices`)
