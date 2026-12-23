@@ -1,11 +1,18 @@
 # TransForge
 
-TransForge keeps a static website translated into many languages, using a translation model that you run yourself.
+TransForge keeps a static website translated into many languages, using a translation model that you run yourself. It is a command-line tool for a person or small team who keep their site as Markdown pages (and YAML or JSON string files) and want every language to follow the English. You run it by hand or on a timer; it writes `about.ja.md` beside `about.md` and leaves the building of the site to you.
+
+[Try it in five minutes](#try-it-in-five-minutes).
 
 <table>
   <tr>
-    <td width="50%"><img src="docs/screenshots/readme/cli-status-plan.png" alt="transforge status, plan and config for a small example site: one sibling current, one stale, the rest missing, with the counts of siblings that match and are behind the English"><br><sub><code>status</code> and <code>plan</code> show which language siblings are current, stale or missing, decided by content hash rather than file times.</sub></td>
-    <td width="50%"><img src="docs/screenshots/readme/cli-help.png" alt="transforge --help listing status, plan, run, repair, single, text, accept, verify, baseline, warmup, models, report, config, init, doctor and review, with auth, exit codes and backends"><br><sub>The full command set, config locations, auth and exit codes in <code>transforge --help</code>.</sub></td>
+    <td><img src="docs/screenshots/readme/cli-pending.png" alt="transforge pending for a small example site: a hold with its reason, one hand-edited page that needs a person with the command to run, and three items the next run will translate"><br><sub><code>pending</code> says what is waiting, why, and what happens next.</sub></td>
+  </tr>
+  <tr>
+    <td><img src="docs/screenshots/readme/cli-status-plan.png" alt="transforge status, plan and config for a small example site: a summary first, then one copy current, one stale and the rest missing, then the jobs a run would do and the resolved settings"><br><sub><code>status</code> and <code>plan</code> show which copies are current, stale or missing, decided by content hash rather than file times.</sub></td>
+  </tr>
+  <tr>
+    <td><img src="docs/screenshots/readme/cli-help.png" alt="the command list from transforge --help: status, pending, keys, restore, hold, plan, run, single, text, repair, baseline, accept, verify, warmup, models, report and config"><br><sub>The command list from <code>transforge --help</code>.</sub></td>
   </tr>
 </table>
 
@@ -24,34 +31,133 @@ TransForge keeps a static website translated into many languages, using a transl
 
 **Checks the result before it counts.** Output is verified structurally: headings, code, links, images, numbers, and scripts or inline handlers that the English does not have. A page that fails is flagged (`ATTN`, or `HELD` after repeated tries) and is never reported as current. Writes are atomic.
 
+**Lets you go back.** A copy is backed up before a run replaces it, and `restore` puts it back.
+
+**Says why nothing is happening.** `pending` shows what waits and why, including a reason your scheduler recorded with `hold` when it skips a run.
+
+**Has a fallback you can switch on.** An `[away]` table can send overdue work to an OpenAI-compatible service when your server cannot be used. It is off unless you turn it on ([reference](docs/reference.md#the-away-fallback)).
+
 **Additionally:**
 - Plain files in your site tree: `page.md` gets `page.ja.md` beside it ([naming](docs/reference.md))
 - Built-in names for 15 languages; you list the languages per site
 - YAML and JSON string catalogs, not only pages ([reference](docs/reference.md))
-- Works with a StudioForge or llama.cpp server, or an OpenAI-compatible API
+- Works with a StudioForge server, or with an OpenAI-compatible `/v1` API (`backend = "openai"`)
 - Can pin the model to one GPU and takes a lease before using it ([reference](docs/reference.md))
 - Optional second pass that corrects only the top of each page with an API of your choice ([reference](docs/reference.md))
 - Offline `status`, `plan` and `--dry-run` that make no model call
 - Exit codes that say "try again later" apart from "something is wrong" ([reference](docs/reference.md))
 
-## Quick start
+## Try it in five minutes
 
-You need a model server that speaks the OpenAI-style `/v1` API (for example a StudioForge or llama.cpp server). Python 3.11 or newer; `uv` fetches one if needed.
+You need a model server with an OpenAI-style `/v1` API. Python 3.11 or newer; `uv` fetches one if needed. The commands below are for a POSIX shell; other install paths (pipx, venv, Docker, Windows, macOS) are in [docs/install.md](docs/install.md).
+
+**1. Install.**
 
 ```bash
 uv tool install git+https://github.com/LaserLloyd/TransForge   # scrub-ok: public repo URL
-transforge init                  # writes ~/.config/transforge/config.toml
-$EDITOR ~/.config/transforge/config.toml   # set endpoint, model, and your site's root and languages
-export TRANSFORGE_LLM_API_KEY=...          # only if your server wants a key
-transforge doctor                # checks the config and the server
-transforge status --all          # offline: which siblings are missing or stale
-transforge pending               # what waits, why, and what happens next
-transforge keys --test           # are the keys there and accepted
-transforge run --site example --dry-run    # lists what would be sent, calls nothing
-transforge run --site example    # translates and verifies
 ```
 
-You should see each page listed as current, stale or missing, then the new `*.ja.md`-style files next to your English pages. Other install paths (pipx, venv, Docker, Windows, macOS): [docs/install.md](docs/install.md).
+**2. Make two sample pages** (or skip this and use your own site).
+
+```bash
+mkdir -p ~/sites/example/content/pages ~/sites/example/content/projects
+cat > ~/sites/example/content/pages/visit.md <<'EOF'
+---
+title: Visit us
+excerpt: Opening times and the way in.
+---
+
+## When to come
+
+The gate is open from 9 to 12 every Saturday. Bring gloves and a bottle of water. Use
+the side entrance next to the bus stop, and close it behind you so the hens stay in.
+EOF
+cat > ~/sites/example/content/projects/rain-barrel.md <<'EOF'
+---
+title: The rain barrel
+excerpt: Collecting water from the shed roof.
+---
+
+## What you need
+
+One barrel of 200 litres, a short pipe and two bricks to lift it off the ground.
+
+## Looking after it
+
+Clean the screen once a month and empty the barrel before the first frost.
+EOF
+```
+
+**3. Write the config.** Use your server's address and a model it serves.
+
+```bash
+transforge init --name example --root '~/sites/example' --languages ja,de \
+  --endpoint http://localhost:1234 --model publisher/repo/file-stem
+transforge models          # lists what the server offers, if the model name was a guess
+```
+
+The default backend is [StudioForge](docs/reference.md#warmup-concurrency-leases). For any other server (llama.cpp's own server, for example), add `backend = "openai"` under `[defaults]` in `~/.config/transforge/config.toml`. If that server wants a key, also add `api_key_env = "NAME_OF_YOUR_VARIABLE"`.
+
+**4. Check, look, then translate.**
+
+```bash
+export TRANSFORGE_LLM_API_KEY=...          # only if a StudioForge server wants a key
+transforge doctor                          # checks the config and the server
+transforge status --all                    # offline; exit code 1 means work is waiting
+transforge run --site example --dry-run    # lists what would be sent, calls nothing
+transforge run --site example              # translates and verifies
+transforge pending                         # what still waits, and why
+```
+
+`run` prints `OK` for each page and language, and the new `visit.ja.md`, `visit.de.md` and so on appear next to the English pages.
+
+## Where keys go
+
+A key is read from an environment variable. For a StudioForge server that is `TRANSFORGE_LLM_API_KEY` (or `STUDIOFORGE_API_KEY`); for `backend = "openai"` it is the variable named in `api_key_env`. A timer has its own environment, so the key has to be set there too, or listed as a file of `NAME=value` lines in `env_files`.
+
+```bash
+transforge keys            # each key by name, where it was read from, present or missing
+transforge keys --test     # asks each service whether it accepts the key
+```
+
+A key's value is never printed. Details: [Keys](docs/reference.md#keys).
+
+## Backup and restore
+
+Every copy a run replaces is kept in `~/.local/state/transforge/backups/<site>/<date-time>/`.
+
+```bash
+transforge restore --list
+transforge restore --files content/pages/visit.md --langs de --dry-run
+transforge restore --files content/pages/visit.md --langs de
+```
+
+A restored copy counts as hand-edited, so its text is protected. The record of which English it was made from goes back with it: if the English has changed since, `restore` says so and `pending` lists the copy as behind. To keep it exactly as it is, use `transforge accept --files content/pages/visit.md --langs de`; to translate it again, use `transforge run --force` with the same options. The state folder holds the record of what each copy was made from, so include it in your own backups together with your site.
+
+## When something goes wrong
+
+Start with `transforge pending`.
+
+| What you see | What to do |
+|---|---|
+| `rig unreachable`, or "the model server stopped answering" (exit 4) | Start or check the server. Nothing is counted against the pages; run again. |
+| `rig returned HTTP 404 ... /api/status` | The server is not StudioForge: set `backend = "openai"`. |
+| A line naming a key, exit 2 | `transforge keys --test`, then set the key it names. |
+| Exit 6 | Nothing is broken: the GPU is leased, another run is working, or pages are waiting for the reason in the `HELD` lines. Run again later. |
+| "the disk is full" or "read-only" (exit 1) | Make room, then run again. |
+| "content folder missing" (exit 2) | The site is moved or half-built. Restore the folder or fix `content_dirs`. |
+| `HELD ... half-written` | Finish saving the English page; the next run takes it. |
+| `BAD` from `verify` | Run the `fix:` command it prints, after reading the page. |
+| A translation got worse | `transforge restore` |
+
+## Limits
+
+- It translates Markdown pages and YAML or JSON string files from English. It does not build your site, and it does not read text inside images.
+- Folders in `content_dirs` are not searched recursively.
+- The checks are about structure, numbers and obvious failures. They cannot tell you a translation reads well; have a speaker of the language look at what matters.
+- A translated page shorter than 200 characters is refused as suspiciously small, even when the English page is short too.
+- The `[away]` fallback takes over only when the server cannot be used at the start of a run, not when it stops answering halfway.
+- On native Windows there is no lock, so do not run two commands on one site at the same time.
 
 ## Requirements
 

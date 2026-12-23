@@ -5,6 +5,18 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
 
 ## Unreleased
 
+### Changed
+- `accept` keeps a person's corrected copy protected; `accept --release` hands
+  it back to the tool.
+- `verify` judges only copies made from the current English: older ones are
+  listed as `BEHIND`, smaller differences as `WARN`, and only `BAD` changes the
+  exit code. It prints the commands that fix what it found.
+- A catalog string kept English after failing the checks is tried once more when
+  the model changes.
+- With `--stop-after`, a page cut off three times is tried once a day instead of in
+  every run, and at once when its English changes.
+- A 5xx answer when a run starts exits 4 (unreachable), not 1.
+
 ### Added
 - `pending`: what waits for translation, why, for how long and what happens
   next, in plain words or as `--json`. `status` now starts with a short summary
@@ -19,6 +31,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
   translated and terms with one fixed translation per language. Protected before
   the model call, checked after it, and a change re-translates only the pages,
   sections and catalog strings whose copy lacks the term. See `docs/reference.md`.
+- `restore`: put back a copy that a run replaced (`--list`, `--stamp`,
+  `--dry-run`), with the record of the English it was made from, so an old copy
+  is never shown as current. It counts as hand-edited. Catalog language files
+  are now backed up too.
+- `hold "reason"` / `hold --clear`: a scheduler records why it skips, and
+  `pending` shows it.
+- An opt-in fallback (`[defaults.away]` or `[sites.<name>.away]`, off by
+  default) sends overdue work to an OpenAI-compatible service when the server
+  cannot be used, capped per run and with an estimated cost printed.
+- `pending` names copies whose English page is gone, and says when no run has
+  finished for days.
 - HTML comments are never sent to the model and come out byte-identical.
 
 ### Fixed
@@ -33,6 +56,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
 - A key the server refuses stops the run and names the key, instead of failing
   every page; the message no longer names the wrong variable for a cloud backend.
 - `status` and `pending` read large catalogs several times faster.
+- A server that stops answering no longer counts against every page: the run
+  stops after three different pages and exits 4. One page the server cannot
+  handle goes last and no longer holds up the others.
+- A full or read-only disk gives a plain message and leaves no half-written file.
+- A damaged state file is replaced by its previous good copy.
+- A half-saved English page, an emptied catalog source or a missing content folder
+  can no longer empty or forget translated copies.
+- An English page edited while a run is under way is taken up by the next run, never
+  recorded as translated.
 
 ## 0.4.0 — 2026-12-02
 

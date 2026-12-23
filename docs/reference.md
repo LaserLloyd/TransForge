@@ -5,7 +5,8 @@ Config, manifest and staleness model, commands, leases, verification, catalogs, 
 ## Files and naming
 
 - Config: `~/.config/transforge/config.toml`
-- State: `~/.local/state/transforge/` — `<site>-manifest.json`, `backups/<site>/<stamp>/`
+- State: `~/.local/state/transforge/` — `<site>-manifest.json`, `backups/<site>/<stamp>/`, and the small files described below (`<site>-behind.json`, `-failures.json`, `-inflight.json`, `-prose.json`)
+- `TRANSFORGE_CONFIG` and `TRANSFORGE_STATE_DIR` point a run at another config file and state folder
 
 Sibling naming: `content/projects/foo.md` → `content/projects/foo.ja.md`.
 
@@ -39,7 +40,7 @@ translate_fields = ["title", "excerpt"]
 | Key | Default | Meaning |
 |---|---|---|
 | `endpoint` | `http://localhost:1234` | Base URL of your StudioForge/llama.cpp server, e.g. `http://localhost:1234` |
-| `backend` | `"studioforge"` | `"studioforge"` (leases, warmup/load, priority) or `"openai"`: any OpenAI-compatible cloud API (e.g. MiniMax, `endpoint = "https://api.minimax.io"`, key via `api_key_env`). The `openai` backend has no lease/bench gate, no model load or `/api/status`, sends no `priority`/`chat_template_kwargs` (only the `extra_params` you list), uses an integer `concurrency` (`"auto"` = 4), and ignores `fallback_model` (set `openai_fallback_model` for a cloud one). HTTP 402 stops the run (exit 8). |
+| `backend` | `"studioforge"` | `"studioforge"` (leases, warmup/load, priority) or `"openai"`: any OpenAI-compatible cloud API, or a local server without StudioForge's routes (llama.cpp's own server, for example) (e.g. MiniMax, `endpoint = "https://api.minimax.io"`, key via `api_key_env`). The `openai` backend has no lease/bench gate, no model load or `/api/status`, sends no `priority`/`chat_template_kwargs` (only the `extra_params` you list), uses an integer `concurrency` (`"auto"` = 4), and ignores `fallback_model` (set `openai_fallback_model` for a cloud one). HTTP 402 stops the run (exit 8). |
 | `model` | `unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q5_K_S` | Full StudioForge model id (`publisher/repo/file-stem`) |
 | `concurrency` | `"auto"` | `"auto"` = follow the server's parallel slots; an integer caps it (still clamped to the live slot count) |
 | `ctx_per_slot` | `16384` | Context per slot requested at warmup |
@@ -61,6 +62,7 @@ translate_fields = ["title", "excerpt"]
 | `fallback_model` | `""` | Model tried once after those retries (`""` = none); `studioforge` backend only |
 | `fallback_prompt_template` | `"instruct"` | Prompt template for `fallback_model` |
 | `openai_fallback_model` | `""` | The fallback for `backend = "openai"` |
+| `away` | unset | The `[defaults.away]` table of the opt-in fallback; see [The away fallback](#the-away-fallback) |
 
 Site keys (only meaningful per-site):
 
@@ -122,6 +124,11 @@ document rejection) rather than silent damage.
 
 `accept` records existing siblings as current without translating them — the way
 to adopt a tree that was translated by something else, or to bless a hand edit.
+A copy that a person edited, or that is recorded as made by hand, stays
+protected after `accept`: it follows the current English but still reads
+`EDITED`, and `EDITED+STALE` once the English moves again. `accept --release`
+hands it back to the tool, so the next run may replace it. An `UNTRACKED` copy
+that `accept` adopts is recorded as an ordinary translation.
 
 ### English leads: only what changed is re-translated
 
@@ -249,8 +256,26 @@ queued after every fresh pair on the next run (so one page that fails every
 night no longer spends the budget first) and `report` names it with the run
 count and the reason. A success clears it.
 
-Existing siblings are copied to `~/.local/state/transforge/backups/<site>/<stamp>/`
-before being overwritten.
+Existing siblings and catalog language files are copied to
+`~/.local/state/transforge/backups/<site>/<stamp>/` before being overwritten
+(see [`restore`](#restore)).
+
+Trouble that is not the page's fault is handled apart from verification:
+
+| What happens | What the run does | Exit |
+|---|---|---|
+| The server gives no usable answer (unreachable, timed out, HTTP 429, 502, 503 or 504) after three tries of one request | Prints `WAIT` for the page and leaves its other languages for the next run. When three different pages got no answer with none answered in between, or nothing at all was answered, the run stops and nothing is counted against the pages; they go last in the next runs (for 20 hours), so a page the server cannot handle does not block the others. If other pages were answered, those without an answer count as page failures | 4 (1 when counted as failures) |
+| The disk is full or read-only | Stops with a message; files are written whole or not at all | 1 |
+| A state file (manifest, failures, behind) is damaged | Uses the previous good copy, `<name>.prev`, and says so. With no good copy, a damaged manifest stops the command; the other two start empty | as usual |
+| A folder in `content_dirs` that the manifest knows pages in is missing (a moved or half-built site) | `run` and `repair` change nothing | 2 |
+| An English page is empty, or its frontmatter is not closed | Left alone and printed as `HELD`, so a half-saved page cannot wipe its copies; `pending` names it (`english_unfinished`) | 6 when nothing else was to do |
+| The English page changes while the run is translating it, or a copy is edited | Nothing is written for that pair; the next run takes the new text | 6 |
+| A catalog's English file has no text in it while its language file has some | That catalog is left alone and printed as `FAIL`, so hand-locked texts are not wiped | 1 |
+| With `--stop-after`, a page already cut off three times before it finished | Tried once a day, and at once when its English changes; otherwise printed as `HELD`. Run it by hand with `--files` and no time limit | 6 when nothing else was to do |
+
+A copy whose English page was deleted or renamed stays on the site; `pending`
+names it (`orphan`) so that you can delete it or restore the English page. A
+manifest entry is kept while its copy is still on disk.
 
 ## Commands
 
@@ -258,6 +283,10 @@ before being overwritten.
 transforge status [--site X | --all] [-v]     summary, then per-language state table (offline: never contacts the rig)
 transforge pending [--site X] [--json]        what waits, why, since when, what happens next
 transforge keys [--site X] [--test] [--json]  each key by name and status (never its value)
+transforge restore [--site X] [--files ..] [--langs ..] [--stamp S] [--list] [--dry-run]
+                                              put back a copy that a run replaced
+transforge hold ["REASON"] [--clear] [--site X]
+                                              record why nothing is being translated
 transforge plan   [--site X] [--langs ..] [--files ..] [--force] [--follow-english]
 transforge run    [--site X] [--langs ..] [--files ..] [--force] [--dry-run]
                   [--workers N] [--no-warmup] [--limit N] [--follow-english]
@@ -265,7 +294,7 @@ transforge run    [--site X] [--langs ..] [--files ..] [--force] [--dry-run]
 transforge single FILE --lang L [--out PATH] [--site X] [--no-warmup]
 transforge text   [TEXT] --to LANG [--from LANG] [--model ID] [--json]
                   [--site X] [--no-warmup]     plain text from TEXT or stdin
-transforge accept [--site X] [--langs ..] [--files ..] [--all]
+transforge accept [--site X] [--langs ..] [--files ..] [--all] [--release]
 transforge baseline [--site X] [--from DIR ..] [--untracked-from DIR] [--adopt-updated] [--dry-run]
                                               record section baselines (manifest only)
 transforge repair [--site X] [--langs ..] [--files ..] [--hand] [--links] [--dry-run]
@@ -309,14 +338,21 @@ last run's result. Exit 0. Nothing is written.
 
 `--json` carries the same: `up_to_date`, `behind_days_max`, `needs_person` (a
 count), `counts` (`items`, `pages`, `pairs`, `languages`, `catalog_texts`,
-`needs_person`, `incomplete`), `last_run` (with one site; `last_runs` per site), and `items`,
+`needs_person`, `incomplete`), `last_run` (with one site; `last_runs` per site), `holds` (per site, `reason` and `days`),
+`fallbacks` (per site with an `away` table, `enabled` and `model`), and `items`,
 each with `site`, `kind` (`page` or `catalog`), `page`, `langs`,
 `all_languages`, `code`, `reason`, `details` (per language), `next`, `command`
 (or null), `needs_person`, `held`, `strings`, `since` and `days`. `code` is one of
 `new_page`, `english_changed`, `glossary_missing`, `number_retry`, `number_held`,
 `field_by_hand`, `check_failed`, `check_failed_waits`, `hand_edited`,
 `untracked`, `catalog_waiting`, `catalog_locked`, `catalog_failed`,
-`catalog_unreadable`, `cut_off`, `in_progress`, `looks_incomplete`.
+`catalog_unreadable`, `cut_off`, `in_progress`, `looks_incomplete`, `orphan`, `english_unfinished`.
+
+The summary at the top also shows a recorded hold, a configured but switched-off
+fallback, and, when no run has finished for two days or more while something
+waits and no hold explains it, a line telling you to check the timer and the
+model server. `orphan` items are listed but, like `looks_incomplete`, do not
+count as waiting.
 
 `looks_incomplete` names a copy that is current by its record but where the prose
 checks find something missing; it does not count as waiting (`up_to_date`), and
@@ -325,6 +361,50 @@ same finding is still refused. `accept --files <page> --langs <lang>`
 records that a flagged copy is right as it is, until its text changes. The findings are kept in
 `<site>-prose.json` by the two texts' hashes (written by `run` and `report`), so
 `pending` and `status` stay quick.
+
+### `restore`
+
+Puts back a copy that a run replaced.
+
+```bash
+transforge restore --list                                   # every backed-up file and its stamps
+transforge restore --files content/projects/foo.md --langs ja --dry-run
+transforge restore --files content/projects/foo.md --langs ja
+transforge restore --files content/projects/foo.md --langs ja --stamp 20260101-120000
+```
+
+`--files` takes English paths (or a catalog's source file) and `--langs`
+defaults to every language of the site. Without `--files`, or with `--list`,
+nothing is changed. Without `--stamp` the newest backup made by a run is used
+(backups made by `restore` itself are skipped; name one with `--stamp` to undo a
+restore). The file that is replaced is backed up first, under a stamp ending in
+`-restore`. Exit 1 if a named file has no such backup.
+
+A restored page copy counts as hand-edited. The record of the English it was
+made from is kept beside each backup (`<file>.entry.json`) and goes back with
+it. So a copy made from older English is behind again (`EDITED+STALE`), and
+`restore` says so: with `follow_english` the next run updates only the parts
+whose English changed, without it runs leave the copy alone. To keep it exactly
+as it is, use `accept --files <page> --langs <lang>`; to translate it again, use
+`run --force` with the same options. A backup without a record (made by an older
+version or by the review stage) counts as behind, for a person to decide. A restored catalog
+file is not protected that way: a string whose English has changed since is
+translated again unless it has `lock: true`.
+
+### `hold`
+
+A scheduler that skips its runs (the graphics card is busy, say) records why, so
+that `pending` and `status` can tell a person:
+
+```bash
+transforge hold --site example "the graphics card is in use for a benchmark"
+transforge hold --site example            # show the current hold
+transforge hold --site example --clear
+```
+
+The hold ends with `--clear`, or when a `run` gets work done with the model or
+finishes cleanly (exit 0). A dry run does not end it. It changes nothing about what
+`run` does.
 
 ### How long a copy has been behind
 
@@ -350,7 +430,8 @@ such note: each carries its own record and is replaced in one step.
 
 ### Keys
 
-`keys` lists the translation key and, when the review is on, the review key: the
+`keys` lists the translation key, the `away` fallback's key when that table names
+one (marked `(off)` while it is disabled) and, when the review is on, the review key: the
 variable name, where it was read from, `present` / `missing` (with `--test`:
 `accepted` / `refused`), when it last worked, and where to set it. `--test` sends
 one authenticated GET per key that changes nothing. A value is never printed.
@@ -493,6 +574,17 @@ One writing command per site at a time (`run`, `repair`, `baseline`, `accept`,
 `flock`, so it applies on Linux, macOS and in the container; on native Windows
 there is no lock.
 
+### `verify`
+
+`verify` re-runs the checks on the copies on disk and prints:
+
+| Line | Meaning |
+|---|---|
+| `BAD <lang> <page>: ...` | A copy that follows the current English fails a check. Makes the exit code 1 |
+| `WARN <lang> <page>: ...` | Worth a look: more paragraph or code tags than the English, an internal link that could point at the page in the reader's language, or prose that looks incomplete. Does not change the exit code |
+| `BEHIND <page>: <langs>` | The copy was made from older English and waits for a run. It is not compared with the new English, except for what no copy may carry (scripts, forms and other active content the English lacks) and for a copy that is nearly empty: those are `BAD` |
+| `fix: transforge ...` | The command that would translate the `BAD` copies again, or (`repair --links`, no model) fix the links. Read the page first: `--force` replaces hand edits |
+
 `run --stop-after SECONDS` (also `repair`) is for timer slots: no new page is
 started after that many seconds, pages in flight finish, the GPU lease is
 released and the run exits 6; the next slot carries on where it stopped.
@@ -553,8 +645,8 @@ strings:
   echo guard for vi/id/tr) when the English has at least three words. A failing string is retried at a lower
   temperature; one that still fails gets an entry with `failed: <reason>` and
   no `text` (the site shows English for it), the run exits 1, and that string
-  is not sent again until its English changes or `run --force --files <source>`
-  retries it (`status` counts it as "English kept").
+  is not sent again until its English changes, the model changes (one more
+  try) or `run --force --files <source>` retries it (`status` counts it as "English kept").
 - A catalog entry that is malformed or points outside the site root is skipped
   with a warning; it never stops the page run.
 
@@ -562,16 +654,56 @@ The site decides what a missing or stale string looks like; the intended
 contract is "use the translation only while its `src` equals the hash of the
 current English text, else show the English".
 
+## The away fallback
+
+A second path for the days your server cannot be used. It is off unless you
+switch it on, and it sends the English text of waiting pages to the service you
+name, so only enable it for content you may send there.
+
+```toml
+[sites.example.away]                   # or [defaults.away] for every site
+enabled = true
+endpoint = "https://api.example.com"   # OpenAI-compatible root
+model = "your-model"
+api_key_env = "YOUR_API_KEY"           # the variable NAME
+after_hours = 48
+max_chars = 200000
+usd_per_million_tokens = 0.5           # optional, for the printed estimate
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `false` | Nothing is sent while this is false. Must be `true` or `false` without quotes; anything else is a config error |
+| `endpoint`, `model`, `api_key_env` | none | All three are required. The key is read from the environment or `env_files`; the rig's own key is never sent |
+| `after_hours` | `48` | The fallback starts only when something this run would translate has been waiting this long; copies that wait for a person do not count |
+| `max_chars` | `200000` | Cap per run, counted as characters of the English files sent, oldest first; a page that does not fit is left. Catalog texts go all together or not at all |
+| `usd_per_million_tokens` | unset | Used to print an estimated cost (about four characters to a token, counted in and out). It is an estimate, not a bill |
+| `prompt_template` | `"instruct"` | As above |
+| `temperature` | `0.3` | As above |
+| `concurrency` | `4` | Requests at once |
+| `extra_params` | `{}` | Merged into the payload |
+
+A site's `away` table replaces the whole `[defaults.away]` table; the two are not
+merged.
+
+It applies to `run` and `repair`, and only when the run cannot begin: the server
+is unreachable or answers with a 5xx error, or the GPU is leased. A server that
+stops answering part way through does not switch over. The run prints an `AWAY`
+line with what it is about to send and the estimated cost. Copies are checked
+like any other, and the manifest records the fallback model's name. When the
+table is present but disabled, or nothing has waited long enough, the run says
+so and exits as it would have without it. HTTP 402 from the service exits 8.
+
 ## Exit codes
 
 | Code | Meaning |
 |---|---|
 | 0 | Success / nothing to do |
-| 1 | Translation or verification failures, or a page written with a number of its English still missing (`attention`, not marked current); also `status` when work is pending; also any HTTP refusal other than 401/403 |
-| 2 | Usage or config error; also StudioForge answered 401/403 (missing or wrong API key) on any request, including the lease list |
-| 4 | Rig unreachable |
+| 1 | Translation or verification failures, or a page written with a number of its English still missing (`attention`, not marked current); a full or read-only disk; also `status` when work is pending; also any HTTP refusal other than 401/403 (a 5xx when a run starts exits 4) |
+| 2 | Usage or config error, including a missing content folder; also StudioForge answered 401/403 (missing or wrong API key) on any request, including the lease list |
+| 4 | Rig unreachable, answering with a 5xx error when the run starts, or no longer answering during it |
 | 5 | Configured model not present on the rig |
-| 6 | Deferred, nothing is wrong: the GPU is leased (every placement option, when `devices` lists several), another transforge command is working on the same site, or a sibling changed on disk during the run. Run again later |
+| 6 | Deferred, nothing is wrong: the GPU is leased (every placement option, when `devices` lists several), another transforge command is working on the same site, an English page or a sibling changed during the run, or the only work left is `HELD` because of a half-written English page or a page cut off again and again. Run again later |
 | 7 | `review`: the configured API-key environment variable is not set |
 | 8 | `backend = "openai"`: the cloud plan's usage window is exhausted (HTTP 402); stopped without retrying |
 
