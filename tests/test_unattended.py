@@ -126,6 +126,20 @@ class TestOnePageTheServerCannotAnswer(_Runs):
         self.assertEqual(rc, 4, out)
         self.assertEqual(out.count("WAIT ["), 2)
 
+    def test_a_server_that_dies_during_the_board_texts(self):
+        self.catalog("d", text="".join(f"k{i}:\n  title: Text {i}\n" for i in range(5)))
+        self.rig(silent_for("Text"))
+        rc, out = self.cmd(tf.cmd_run)
+        self.assertEqual(rc, 4, out)
+        self.assertIn("1 ok", out)
+        self.assertNotIn("rig leased", out)
+        self.assertEqual(len(tf.recent_silent(self.site)), 3)
+
+    def test_a_deleted_copy_is_not_a_glossary_matter(self):
+        self.assertEqual(self.cmd(tf.cmd_run)[0], 0)
+        os.remove(self.sib_abs)
+        self.assertIn("new_page", self.items())
+
     def test_a_refused_key_is_not_hidden_by_a_time_out(self):
         self.more("zed")
         n = []
@@ -416,6 +430,13 @@ class TestWhatIsUnderneath(_Runs):
         self.cmd(tf.cmd_restore, files=[self.rel], list=False, stamp=None, dry_run=False)
         with open(self.sib_abs, "rb") as f:
             self.assertEqual(f.read(), mine)
+
+    def test_a_copy_that_is_not_behind_never_blocks_a_clean_finish(self):
+        self.assertEqual(self.cmd(tf.cmd_run)[0], 0)
+        with open(self.sib_abs, "ab") as f:
+            f.write(b"<p>\x93quoted\x94</p>\n")
+        self.assertEqual(self.state(), "EDITED")
+        self.assertEqual(self.cmd(tf.cmd_run)[0], 0)
 
     def test_other_work_does_not_hide_a_held_page(self):
         self.more("zed")

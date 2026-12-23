@@ -5047,7 +5047,7 @@ def run_catalogs(site, rig, langs, files=None, force=False, workers=1,
             write_catalog_out(site, book["spec"], book["lang"], book["order"], book["entries"])
     res["silent"] = silent["keys"]
     if silent["keys"] and not res.get("answered"):
-        res["down"] = res.get("down") or "no answer to any text"
+        res["no_answer"] = "no answer to any text"
     return res
 
 
@@ -5564,7 +5564,8 @@ def build_jobs(site, manifest, langs, files, force, follow=False, held=None):
                     held.append((rel_src, lang, HALF_WRITTEN_WHY))
                 continue
             copy_abs = os.path.join(site.root, sibling_path(rel_src, lang))
-            if not (force and files) and os.path.isfile(copy_abs) and bad_bytes(copy_abs):
+            if state in BEHIND_PAIR_STATES and not (force and files) \
+                    and os.path.isfile(copy_abs) and bad_bytes(copy_abs):
                 # parts of it would be kept, and they cannot be read
                 if held is not None:
                     held.append((rel_src, lang, BAD_COPY_WHY))
@@ -6430,9 +6431,12 @@ def _cmd_run(args, sites, box, info):
         results["silent"] = cres.get("silent", [])
         if cres.get("answered"):
             lease_state["answered"] = True
-        if cres.get("down") and not lease_state.get("down") and not lease_state.get("answered"):
-            lease_state.update(stop=True, down=cres["down"], holder="a silent server")
-            print(f"STOP the model server stopped answering ({cres['down']}); the next "
+        # three texts in a row: down, whatever was answered before. Fewer: only
+        # when this whole run got no answer at all
+        down = cres.get("down") or (not lease_state.get("answered") and cres.get("no_answer"))
+        if down and not lease_state.get("down"):
+            lease_state.update(stop=True, down=down, holder="a silent server")
+            print(f"STOP the model server stopped answering ({down}); the next "
                   "run tries again", file=sys.stderr)
         info["catalogs_deferred"] = bool(cres["leased"])
 
@@ -6737,7 +6741,7 @@ def _pair_reason(site, manifest, fails, rel, lang, state, src_sha):
     if n:
         return ("check_failed", f"failed the checks {n} time(s), last: {fail.get('why', '')}",
                 NEXT_RUN, None, False, False)
-    if entry.get("src_sha") == src_sha:
+    if state != "MISSING" and entry.get("src_sha") == src_sha:
         return ("glossary_missing", "the copy lacks a fixed term from the glossary",
                 NEXT_RUN, None, False, False)
     why = "the English changed"
