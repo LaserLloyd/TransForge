@@ -244,10 +244,26 @@ class TestHolds(_Cli):
         write(os.path.join(self.root, "ui.yaml"), "k:\n  title: One\n")
         self.config('catalogs = [{source = "ui.yaml", out = "ui.{lang}.yaml", '
                     'select = ["/*/title"]}]\n')
-        self.sf.hold = {CHAT: 10 ** 6}
-        rc, out = self.cli("run", "--stop-after", "300")
-        self.assertEqual(rc, 6, out)
-        self.assertIn("rig leased by 'more urgent work'", out)
+        for hold in ({CHAT: 10 ** 6}, {LOAD: 16}):      # (the load: granted after the end)
+            with self.subTest(hold):
+                self.sf.hold, self.sf.loaded = hold, False
+                rc, out = self.cli("run", "--stop-after", "300")
+                self.assertEqual(rc, 6, out)
+                self.assertIn("rig leased by 'more urgent work'", out)
+
+    def test_waits_that_overlap_count_once(self):
+        rig = tf.Rig(tf.load_config()[1]["t"])
+        t = 1000.0
+        with mock.patch.object(tf.time, "monotonic", lambda: t), \
+                contextlib.redirect_stderr(io.StringIO()):
+            def nap(s):
+                nonlocal t
+                t += s
+            with mock.patch.object(tf.time, "sleep", nap):
+                rig.wait_out_hold("priority_hold", 20, t)
+                t -= 20                          # a second thread, the same 20 s
+                rig.wait_out_hold("priority_hold", 20, t)
+        self.assertEqual(rig.held_s, 20)
 
     def test_the_cloud_fallback_is_not_started_with_no_time_left(self):
         self.config('[sites.t.away]\nenabled = true\nendpoint = "http://127.0.0.1:9"\n'

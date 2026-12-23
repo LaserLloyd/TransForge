@@ -1200,7 +1200,9 @@ class Rig:
         self.forbidden = 0            # 403 answers to model calls
         self.hold_until = None        # time.monotonic() at which a hold is no longer waited out
         self.waiting = set()          # threads whose last answer was "wait"
-        self.held_s = 0.0             # time this run has spent waiting, over all threads
+        self.held_s = 0.0             # time this run has spent waiting (overlaps count once)
+        self._held_to = 0.0
+        self._held_lock = threading.Lock()
         self._said_hold = None
 
     def _req(self, method, path, body=None, need_key=False, timeout=30):
@@ -1252,7 +1254,10 @@ class Rig:
                   file=sys.stderr)
         self.touch_lease()            # a long wait must not let our own lease lapse
         time.sleep(min(max(float(retry or 10), 1.0), 60.0, max(limit - now, 1.0)))
-        self.held_s += time.monotonic() - now
+        with self._held_lock:
+            end = time.monotonic()
+            self.held_s += max(0.0, end - max(now, self._held_to))
+            self._held_to = max(self._held_to, end)
 
     def api_key(self):
         """The StudioForge bearer key, or "" (see API_KEY_ENV above)."""
@@ -1433,6 +1438,7 @@ class Rig:
                                  timeout=600)
             except urllib.error.HTTPError as e:
                 if e.code in (403, 404, 405):
+                    self.answered()
                     e.close()
                     print(f"warning: could not take a GPU lease (HTTP {e.code}); "
                           "running pinned without one", file=sys.stderr)
@@ -1632,6 +1638,7 @@ class Rig:
                     self.wait_out_hold(code, retry, held_since)
                     attempt -= 1
                     continue
+                self.answered()                  # something else than "wait"
                 if code in ("insufficient_vram", "allowed_devices_unavailable",
                             "context_exceeded", "model_not_found"):
                     raise RuntimeError(last_err)     # retrying cannot change it
@@ -6560,6 +6567,10 @@ def _cmd_run(args, sites, box, info):
         results["leased"] += cres["leased"]
         if cres.get("auth"):
             lease_state["auth"] = True
+        elif cres["leased"] and not cres.get("holder") \
+                and lease_state.get("holder") == HOLD_HOLDER:
+            print(f"SKIP [   CATALOG] rig leased by '{HOLD_HOLDER}' — backing off",
+                  file=sys.stderr)
         if cres.get("holder"):        # the card is taken: no page is started either
             lease_state.update(stop=True, holder=cres["holder"])
         if cres.get("quota"):
