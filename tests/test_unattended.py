@@ -17,6 +17,9 @@ class _Runs(_H):
         class R(FakeRig):
             served = False
 
+            def api_key_source(s):
+                return ""
+
             def chat(s, m, *a):
                 out = chat(lambda: FakeRig.chat(s, m, *a), str(m))
                 s.served = True
@@ -108,6 +111,10 @@ class TestOnePageTheServerCannotAnswer(_Runs):
         self.rig(silent_for("intro"))
         self.assertEqual(self.cmd(tf.cmd_run)[0], 4)
         self.assertIn("gave no answer", self.items()["no_answer"]["reason"])
+        self.rig(lambda real, text: real())
+        self.assertEqual(self.cmd(tf.cmd_run)[0], 0)
+        write(self.src_abs, page("newer", "alpha", "beta"))
+        self.assertIn("english_changed", self.items())
 
     def test_two_board_texts_in_many_languages_are_enough_to_stop(self):
         os.remove(self.src_abs)

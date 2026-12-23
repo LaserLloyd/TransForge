@@ -5343,6 +5343,8 @@ def note_behind(site, rows, cats=None):
     with _behind_lock(site):
         d, pairs, catalogs = behind_since(site, rows, cats)
         d.update(version=1, seeded=True, pairs=pairs, catalogs=catalogs)
+        if d.get("silent"):          # a page that has caught up got its answer
+            d["silent"] = {k: t for k, t in d["silent"].items() if "#" in k or k in pairs}
         _save_behind(site, d)
     return pairs, catalogs
 
