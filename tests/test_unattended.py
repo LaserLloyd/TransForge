@@ -388,8 +388,8 @@ class TestWhatIsUnderneath(_Runs):
         self.more("zed")
         self.cmd(tf.cmd_hold, reason=["lent"], clear=False)
         self.rig(lambda real, text: real(),
-                 bench_lease=lambda s: {"holder": "crucibleforge"},
-                 blocking_lease=lambda s: {"holder": "crucibleforge"})
+                 bench_lease=lambda s: {"holder": "benchmark"},
+                 blocking_lease=lambda s: {"holder": "benchmark"})
         self.assertEqual(self.cmd(tf.cmd_run)[0], 6)
         self.assertIn("hold", tf.load_behind(self.site))
 
