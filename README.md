@@ -195,3 +195,9 @@ Co-op Translator does a similar job from the command line or GitHub Actions, and
 ## License and contact
 
 MIT No Attribution ([MIT-0](LICENSE)). Releases up to 0.2.0 were MIT. Changes are listed in [CHANGELOG.md](CHANGELOG.md). Issues and pull requests go to the GitHub repository.
+
+## Recent updates
+
+- **2026-12-23 (on `dev`, after 0.4.0):** You can put back a translation that a run replaced with `restore`, and `pending` now says what is waiting, why, and what happens next. One page the server cannot handle, a full disk or a half-saved file no longer stops or damages the rest, and a run never reports work as finished while something is still held back.
+
+Older changes: [CHANGELOG.md](CHANGELOG.md).
