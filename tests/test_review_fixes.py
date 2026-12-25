@@ -307,7 +307,7 @@ class TestSmallGuards(_S):
                                               "select": ["/*/title"]}])
         write(self.src_abs, page("i", "a", "b"))
         tf.note_run(self.site, {}, catalogs_deferred=True)
-        self.assertEqual(self.cmd(tf.cmd_run, stop_after=1e-9)[0], 6)
+        self.assertEqual(self.cmd(tf.cmd_run, stop_after=-1)[0], 6)
         self.assertFalse(self.behind()["catalogs_deferred"])
 
     def test_a_damaged_state_file_is_seeded_again_from_the_english(self):

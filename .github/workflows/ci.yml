@@ -79,4 +79,9 @@ jobs:
       - name: Install dependencies
         run: pip install pyyaml
       - name: Run tests
-        run: python -m unittest discover -s tests
+        shell: bash
+        # The names of failed tests also go on the run's page, which can be read without signing in.
+        run: |
+          python -m unittest discover -s tests 2>&1 | tee tests.log && exit 0
+          grep -E '^(ERROR|FAIL): |^[A-Za-z]+(Error|Exception):' tests.log | cut -c1-300 | sed 's/^/::error::/'
+          exit 1

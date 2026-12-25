@@ -107,7 +107,7 @@ class TestCatalogTurn(_Behind):
         write(self.src_abs, page("intro", "alpha", "beta"))
 
     def test_catalogs_left_by_a_cut_run_go_first_next_time(self):
-        rc, out = self.cmd(tf.cmd_run, stop_after=1e-9)
+        rc, out = self.cmd(tf.cmd_run, stop_after=-1)   # already over: a clock can stand still for 15 ms
         self.assertEqual(rc, 6, out)
         self.assertTrue(self.state()["catalogs_deferred"])
         self.assertIn("put off", self.state()["last_run"]["note"])
