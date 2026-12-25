@@ -188,6 +188,8 @@ class TestDamagedState(_H):
 
 
 class TestTwoAtOnce(_H):
+    @unittest.skipIf(os.name == "nt", "native Windows has no fcntl: the site lock "
+                     "only warns there")
     def test_the_second_writer_stands_down(self):
         with tf.site_lock("t"):
             with self.assertRaises(SystemExit) as e, tf.site_lock("t"):

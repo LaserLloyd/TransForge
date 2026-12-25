@@ -8,6 +8,7 @@ Run from the repo root:  python -m unittest discover -s tests
 """
 import contextlib
 import io
+import json
 import os
 import sys
 import time
@@ -94,7 +95,7 @@ class _Cli(el._Site):
     def config(self, extra=""):
         write(os.path.join(self.root, "c.toml"),
               f'[defaults]\nendpoint = "{self.sf.url}"\nmodel = "vendor/m"\n'
-              f'devices = [1]\nconcurrency = 1\n[sites.t]\nroot = "{self.root}"\n'
+              f'devices = [1]\nconcurrency = 1\n[sites.t]\nroot = {json.dumps(self.root)}\n'
               f'content_dirs = ["content/projects"]\nlanguages = ["ja"]\n{extra}')
 
     def cli(self, *argv):

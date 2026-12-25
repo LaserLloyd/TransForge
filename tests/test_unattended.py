@@ -6,7 +6,6 @@ import os
 import time
 from unittest import mock
 
-import test_english_leads as el
 from test_english_leads import FakeRig, page, tf, write
 from test_hardening import PAGE, _H
 
